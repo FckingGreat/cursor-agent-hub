@@ -230,6 +230,16 @@ export function buildApi(hub) {
     return { ok: true, endpoints: hub.endpoints(), url: hub.url };
   });
 
+  r.add('POST', '/api/tunnel', {}, ({ body, session }) => {
+    needSudo(session);
+    validate(body, {
+      mode: { type: 'string', pattern: /^(none|named|quick|cloudflared)$/, optional: true },
+      token: { type: 'string', min: 20, max: 2048, optional: true },
+      clearToken: { type: 'boolean', optional: true },
+    });
+    return hub.setTunnel(body, 'panel');
+  });
+
   // ---------- Telegram (optional) ----------
   r.add('POST', '/api/telegram/connect', {}, async ({ body, session }) => {
     needSudo(session);

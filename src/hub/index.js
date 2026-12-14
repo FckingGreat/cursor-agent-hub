@@ -11,7 +11,7 @@ import { buildApi } from './api.js';
 import { Bot } from './bot.js';
 import { clientIp, createServer } from './http.js';
 import { bumpStats, LIMITS } from './state.js';
-import { PersistentTunnel, ensureCloudflared, waitReachable } from './tunnel.js';
+import { NamedTunnel, QuickTunnel, ensureCloudflared, normalizeTunnelMode, waitReachable } from './tunnel.js';
 
 const FIELD_MAX = { text: 20000, output: 6000, command: 4000, input: 3000, file: 500, old: 6000, new: 6000 };
 const HELLO_MAX = 8 * 1024;
@@ -38,10 +38,13 @@ export class Hub {
    * @param {object} o
    * @param {object} o.cfg hub machine config
    * @param {import('./state.js').Store} o.store
+   * @param {object} [o.secrets]
    */
-  constructor({ cfg, store }) {
+  constructor({ cfg, store, secrets = {}, persist = null }) {
     this.cfg = cfg;
     this.store = store;
+    this.secrets = secrets;
+    this.persist = persist;
     this.nodeId = cfg.nodeId;
     this.startedAt = Date.now();
     this.url = null;
@@ -89,21 +92,33 @@ export class Hub {
   }
 
   async startTunnel() {
-    if (this.cfg.tunnel === 'none') {
+    const mode = normalizeTunnelMode(this.cfg.tunnel);
+    this.cfg.tunnel = mode;
+    if (mode === 'none') {
       this.updateUrls();
       return;
     }
     try {
       const bin = await ensureCloudflared(this.cfg.cloudflaredPath);
-      this.tunnel = new PersistentTunnel(this.cfg.hubPort, bin);
-      this.tunnelUrl = await this.tunnel.start();
-      this.tunnel.on('url', (u) => {
-        this.tunnelUrl = u;
+      if (mode === 'named') {
+        const token = this.secrets.tunnelToken || process.env.AGENT_HUB_TUNNEL_TOKEN || '';
+        this.tunnel = new NamedTunnel(this.cfg.hubPort, bin, { token, publicUrl: this.net.publicUrl });
+        this.tunnelUrl = null; // panel URL is publicUrl, not a random trycloudflare host
+        await this.tunnel.start();
+        this.tunnel.on('url', () => this.updateUrls());
         this.updateUrls();
-      });
-      this.updateUrls();
-      if (!(await waitReachable(this.tunnelUrl, 45_000))) await this.tunnel.verify();
-      this.tunnelUrl = this.tunnel.url;
+        if (!(await waitReachable(this.url, 45_000))) await this.tunnel.verify();
+      } else {
+        this.tunnel = new QuickTunnel(this.cfg.hubPort, bin);
+        this.tunnelUrl = await this.tunnel.start();
+        this.tunnel.on('url', (u) => {
+          this.tunnelUrl = u;
+          this.updateUrls();
+        });
+        this.updateUrls();
+        if (!(await waitReachable(this.tunnelUrl, 45_000))) await this.tunnel.verify();
+        this.tunnelUrl = this.tunnel.url;
+      }
     } catch (e) {
       log.error('tunnel failed, panel is only available locally', e.message);
     }
@@ -169,6 +184,17 @@ export class Hub {
     this.store.audit('network_changed', actor, { publicHost, publicUrl });
     await this.applyGateway();
     this.updateUrls();
+  }
+
+  /** Persist tunnel mode (+ optional connector token). Token is never returned to the panel. */
+  setTunnel({ mode, token, clearToken }, actor) {
+    const next = normalizeTunnelMode(mode ?? this.cfg.tunnel);
+    this.cfg.tunnel = next;
+    if (clearToken) this.secrets.tunnelToken = null;
+    if (typeof token === 'string' && token.trim()) this.secrets.tunnelToken = token.trim();
+    this.persist?.();
+    this.store.audit('tunnel_changed', actor, { mode: next, hasToken: !!this.secrets.tunnelToken });
+    return { mode: next, hasToken: !!this.secrets.tunnelToken, needsRestart: true };
   }
 
   async stop() {
@@ -396,37 +422,45 @@ export class Hub {
   }
 
   // ---------- chats ----------
-  ingest(nodeId, { agentKey, workspace, model, ev }) {
+  ingest(nodeId, { agentKey, workspace, model, ev, title, ts, imported }) {
     if (typeof agentKey !== 'string' || !agentKey || agentKey.length > 120 || !ev) return;
     const agentId = `${nodeId}:${agentKey}`;
-    const e = { id: randomId(8), ts: Date.now(), ...sanitizeEvent(ev) };
+    const when = Number.isFinite(ts) ? ts : Date.now();
+    const e = { id: randomId(8), ts: when, ...sanitizeEvent(ev) };
+    if (imported) e.imported = true;
     let agent;
+    let skipBroadcast = false;
     this.store.mutate((s) => {
       const ws = String(workspace || '').slice(0, 500) || '(без проекта)';
       const projectId = sha256(`${nodeId}|${ws}`).slice(0, 16);
       if (!s.projects[projectId]) {
         const fid = s.nodes[nodeId]?.folderId;
-        s.projects[projectId] = { id: projectId, nodeId, path: ws, name: basename(ws.replace(/[\\/]+$/, '')) || ws, folderId: fid && s.folders[fid] ? fid : null, created: Date.now() };
+        s.projects[projectId] = { id: projectId, nodeId, path: ws, name: basename(ws.replace(/[\\/]+$/, '')) || ws, folderId: fid && s.folders[fid] ? fid : null, created: when };
       }
       agent = s.agents[agentId];
       if (!agent) {
         agent = s.agents[agentId] = {
-          id: agentId, sid: randomId(5), nodeId, agentKey, projectId, title: '', status: 'working',
-          created: Date.now(), lastActivity: Date.now(), hold: false, holdMinutes: s.settings.holdDefaultMinutes,
+          id: agentId, sid: randomId(5), nodeId, agentKey, projectId, title: '', status: imported ? 'idle' : 'working',
+          created: when, lastActivity: when, hold: false, holdMinutes: s.settings.holdDefaultMinutes,
           pinned: false, unread: 0, model: null, lastText: '', holdUntil: null,
         };
+      } else if (imported && (s.feeds[agentId] || []).length > 0) {
+        // already have history (previous import or live hooks) — do not re-import
+        skipBroadcast = true;
+        return;
       }
-      agent.lastActivity = e.ts;
+      if (title && !agent.title) agent.title = String(title).replace(/\s+/g, ' ').slice(0, 80);
+      agent.lastActivity = Math.max(agent.lastActivity || 0, e.ts);
       if (model) agent.model = String(model).slice(0, 60);
       switch (e.kind) {
         case 'user_prompt':
-          agent.status = 'working';
+          if (!imported) agent.status = 'working';
           agent.stopRequested = false;
           if (!agent.title && e.text) agent.title = e.text.replace(/\s+/g, ' ').slice(0, 80);
           break;
         case 'agent_response':
           agent.lastText = clip(e.text, 4000);
-          agent.unread += 1;
+          if (!imported) agent.unread += 1;
           break;
         case 'stop':
           agent.stopRequested = false;
@@ -438,19 +472,24 @@ export class Hub {
           agent.holdUntil = null;
           break;
         case 'session_end':
-          agent.status = 'ended';
+          agent.status = imported ? 'idle' : 'ended';
           agent.holdUntil = null;
           break;
         default:
-          if (agent.status !== 'working' && !['session_start', 'progress'].includes(e.kind)) agent.status = 'working';
+          if (!imported && agent.status !== 'working' && !['session_start', 'progress'].includes(e.kind)) agent.status = 'working';
       }
-      bumpStats(s, agent.projectId, e.kind, e.ts);
+      if (!imported) bumpStats(s, agent.projectId, e.kind, e.ts);
       const feed = (s.feeds[agentId] ||= []);
+      if (imported && feed.some((x) => x.kind === e.kind && x.ts === e.ts && x.text === e.text)) {
+        skipBroadcast = true;
+        return;
+      }
       feed.push(e);
       if (feed.length > LIMITS.feedPerAgent) feed.splice(0, feed.length - LIMITS.feedPerAgent);
     });
+    if (skipBroadcast || !agent) return;
     this.broadcast({ type: 'event', agentId, event: e, agent: this.agentView(agent) });
-    if (e.kind === 'stop' && e.status === 'completed') this.bot.notifyAgentStop(agent, e).catch((err) => log.warn('notify failed', err.message));
+    if (!imported && e.kind === 'stop' && e.status === 'completed') this.bot.notifyAgentStop(agent, e).catch((err) => log.warn('notify failed', err.message));
   }
 
   agentView(a) {
@@ -625,7 +664,12 @@ export class Hub {
     const links = Object.values(this.s.links).map(({ secret, ...l }) => ({ ...l, active: !l.revoked && l.exp > Date.now() && (!l.maxUses || l.uses < l.maxUses) }));
     const t = this.s.telegram;
     return {
-      hub: { id: this.s.hubId, name: this.cfg.nodeName, repo: this.cfg.repo || DEFAULT_REPO, url: this.url, tunnelUrl: this.tunnelUrl, endpoints: this.endpoints(), network: this.net, gatewayPort: this.cfg.gatewayPort, since: this.startedAt, version: VERSION, keyHint: this.s.admin.keyHint, keyCreatedAt: this.s.admin.keyCreatedAt },
+      hub: {
+        id: this.s.hubId, name: this.cfg.nodeName, repo: this.cfg.repo || DEFAULT_REPO, url: this.url, tunnelUrl: this.tunnelUrl,
+        tunnelMode: normalizeTunnelMode(this.cfg.tunnel), tunnelHasToken: !!this.secrets.tunnelToken,
+        endpoints: this.endpoints(), network: this.net, gatewayPort: this.cfg.gatewayPort, since: this.startedAt, version: VERSION,
+        keyHint: this.s.admin.keyHint, keyCreatedAt: this.s.admin.keyCreatedAt,
+      },
       folders: Object.values(this.s.folders),
       projects: Object.values(this.s.projects),
       agents,

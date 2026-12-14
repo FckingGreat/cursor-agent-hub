@@ -1,4 +1,5 @@
-// Node-side agent logic: turns Cursor hook payloads into hub events and hands owner messages back to agents.
+// Node-side agent logic: turns Cursor / Grok Build hook payloads into hub events and hands owner messages back to agents.
+import { scanLocalChats } from './chat-scan.js';
 import { safe } from './redact.js';
 import { log } from './log.js';
 
@@ -33,6 +34,8 @@ export class NodeSide {
     this.outbox = [];
     this.lastByWorkspace = new Map(); // workspace -> agentKey
     this.meta = new Map(); // agentKey -> {workspace, model}
+    this.synced = false;
+    this.syncing = false;
   }
 
   get cfg() {
@@ -45,6 +48,38 @@ export class NodeSide {
     link.send({ t: 'info', paused: this.cfg.paused, readOnly: this.cfg.readOnly });
     const pending = this.outbox.splice(0);
     for (const m of pending) link.send(m);
+    this.syncChats().catch((e) => log.warn('chat sync failed', e.message));
+  }
+
+  /** Pull existing Cursor / Grok Build chats into the hub once per connection. */
+  async syncChats() {
+    if (this.synced || this.syncing || !this.link) return;
+    this.syncing = true;
+    try {
+      const chats = scanLocalChats();
+      for (const chat of chats) {
+        this.meta.set(chat.agentKey, { workspace: chat.workspace });
+        if (chat.workspace) this.lastByWorkspace.set(chat.workspace, chat.agentKey);
+        this.send({
+          t: 'event', agentKey: chat.agentKey, workspace: chat.workspace, title: chat.title,
+          ts: chat.created, imported: true, ev: { kind: 'session_start' },
+        });
+        for (const item of chat.events) {
+          this.send({
+            t: 'event', agentKey: chat.agentKey, workspace: chat.workspace, title: chat.title,
+            ts: item.ts, imported: true, ev: item.ev,
+          });
+        }
+        this.send({
+          t: 'event', agentKey: chat.agentKey, workspace: chat.workspace, title: chat.title,
+          ts: chat.updated, imported: true, ev: { kind: 'session_end', reason: 'imported' },
+        });
+      }
+      this.synced = true;
+      if (chats.length) log.info(`pushed ${chats.length} existing chats to hub`);
+    } finally {
+      this.syncing = false;
+    }
   }
 
   send(msg) {

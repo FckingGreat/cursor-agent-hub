@@ -195,8 +195,9 @@ const P = {
   dot: 'M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z',
 };
 const Icon = ({ n, s = 18 }) => html`<svg class="ico" width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${P[n]} /></svg>`;
-const Logo = ({ s = 22, cls = '' }) => html`<svg class=${`logo-mark ${cls}`} width=${s} height=${s} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" aria-hidden="true">
-  <path d="M12 2.5v6M12 15.5v6M2.5 12h6M15.5 12h6M5.3 5.3l4.2 4.2M14.5 14.5l4.2 4.2M5.3 18.7l4.2-4.2M14.5 9.5l4.2-4.2" /></svg>`;
+const Logo = ({ s = 22, cls = '' }) => html`<svg class=${`logo-mark ${cls}`} width=${s} height=${s} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <g stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M12 3v18M3 12h18M6.2 6.2l11.6 11.6M17.8 6.2 6.2 17.8" /></g>
+  <circle cx="12" cy="12" r="2.2" fill="var(--bg, #0a0a0a)" /></svg>`;
 
 // ============ markdown component ============
 function onRichClick(e) {
@@ -1661,32 +1662,63 @@ function NetworkSettings() {
   const n = data.hub.network || {};
   const [host, setHost] = useState(n.publicHost || '');
   const [url, setUrl] = useState(n.publicUrl || '');
+  const [mode, setMode] = useState(data.hub.tunnelMode || 'none');
+  const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
-  const save = async (e) => {
+  const saveNet = async (e) => {
     e.preventDefault();
     setBusy(true);
     try {
       const r = await withSudo(() => api('/api/network', { publicHost: host.trim() || null, publicUrl: url.trim().replace(/\/$/, '') || null }));
-      if (r) toast('Сохранено. Подключённые агенты получили новые адреса');
+      if (r) toast('Адреса сохранены. Подключённые агенты получили обновление');
     } catch (ex) {
       toast(ex.message, 'error');
     } finally {
       setBusy(false);
     }
   };
-  const quickOnly = !n.publicHost && !n.publicUrl;
+  const saveTunnel = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const body = { mode };
+      if (token.trim()) body.token = token.trim();
+      const r = await withSudo(() => api('/api/tunnel', body));
+      if (r) {
+        setToken('');
+        toast('Туннель сохранён. На машине хаба выполните: agent-hub restart');
+        refreshState();
+      }
+    } catch (ex) {
+      toast(ex.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const stable = !!(n.publicHost || n.publicUrl || data.hub.tunnelMode === 'named');
   return html`<div class="glass panel settings">
     <h3><${Icon} n="globe" /> Адреса хаба</h3>
     <div class="set-row"><span>Панель</span><span class="row gap min0"><code class="ellipsis">${data.hub.url}</code><button class="icon-btn sm" onClick=${() => copy(data.hub.url, 'Адрес скопирован')}><${Icon} n="copy" s=${14} /></button></span></div>
     <div class="set-row top"><span>Для агентов</span><span class="ep-list">${data.hub.endpoints.map((e) => html`<code>${e}</code>`)}</span></div>
-    ${quickOnly && data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Сейчас работает только временный адрес Cloudflare. Он переживает перезапуски хаба, но меняется после перезагрузки машины хаба. Агенты, которые в этот момент были офлайн, потеряют хаб. Для многих серверов укажите постоянный IP или домен.</span></div>` : null}
-    ${quickOnly && !data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Хаб доступен только с этой машины. Чтобы подключать другие машины, укажите ниже IP или домен этой машины либо включите туннель: <code>agent-hub set tunnel cloudflared</code> и <code>agent-hub restart</code>.</span></div>` : null}
-    <form onSubmit=${save}>
-      <label class="field"><span>Прямой адрес для агентов (IP или домен машины хаба)<small>Хаб откроет порт ${data.hub.gatewayPort} только для подключения агентов. Канал защищён собственным шифрованием, панель на этом порту недоступна.</small></span>
+    ${!stable && data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Сейчас временный trycloudflare. После перезагрузки машины домен сменится. Для постоянства: именованный Cloudflare Tunnel или прямой IP ниже.</span></div>` : null}
+    ${!stable && !data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Хаб доступен только с этой машины. Укажите IP/домен или настройте именованный туннель Cloudflare.</span></div>` : null}
+    <form onSubmit=${saveNet}>
+      <label class="field"><span>Прямой адрес для агентов (IP или домен машины хаба)<small>Хаб откроет порт ${data.hub.gatewayPort} только для агентов. Канал со своим шифрованием, панель на этом порту закрыта.</small></span>
         <input value=${host} onInput=${(e) => setHost(e.target.value)} placeholder="203.0.113.10 или hub.example.com" spellcheck="false" maxlength="255" /></label>
-      <label class="field"><span>Свой HTTPS-адрес панели (необязательно)<small>Если вы сами направили домен или именованный туннель на локальный порт панели</small></span>
+      <label class="field"><span>Постоянный HTTPS-адрес панели<small>Свой домен или hostname именованного Cloudflare Tunnel, направленный на 127.0.0.1:47822</small></span>
         <input value=${url} onInput=${(e) => setUrl(e.target.value)} placeholder="https://hub.example.com" spellcheck="false" maxlength="255" /></label>
-      <div class="row end"><button class="btn primary sm" disabled=${busy}>Сохранить</button></div>
+      <div class="row end"><button class="btn primary sm" disabled=${busy}>Сохранить адреса</button></div>
+    </form>
+    <form class="tunnel-form" onSubmit=${saveTunnel}>
+      <label class="field"><span>Туннель Cloudflare<small>named - постоянный домен (нужен аккаунт Cloudflare). quick - trycloudflare, домен плывёт. none - без туннеля.</small></span>
+        <select value=${mode} onChange=${(e) => setMode(e.target.value)}>
+          <option value="none">none - выключен</option>
+          <option value="named">named - постоянный hostname</option>
+          <option value="quick">quick - временный trycloudflare</option>
+        </select></label>
+      ${mode === 'named' ? html`<label class="field"><span>Tunnel token${data.hub.tunnelHasToken ? ' (сохранён)' : ''}<small>Cloudflare Zero Trust → Networks → Tunnels → ваш туннель → token. В маршруте: HTTP → 127.0.0.1:47822</small></span>
+        <input type="password" value=${token} onInput=${(e) => setToken(e.target.value)} placeholder=${data.hub.tunnelHasToken ? 'оставьте пустым, чтобы не менять' : 'eyJ...'} spellcheck="false" autocomplete="off" maxlength="2048" /></label>` : null}
+      <div class="row end"><button class="btn sm" disabled=${busy}>Сохранить туннель</button></div>
     </form>
   </div>`;
 }

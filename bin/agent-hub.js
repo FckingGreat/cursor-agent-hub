@@ -379,8 +379,54 @@ const commands = {
     const allowed = ['nodeName', 'localPort', 'hubPort', 'gatewayPort', 'tunnel', 'repo', 'telegramApiBase', 'cloudflaredPath'];
     const [, key, value] = argv;
     if (!allowed.includes(key)) throw new Error(`Можно менять: ${allowed.join(', ')}`);
+    if (key === 'tunnel') {
+      const { normalizeTunnelMode } = await import('../src/hub/tunnel.js');
+      const mode = normalizeTunnelMode(value);
+      updateCfg({ tunnel: mode });
+      ok(`tunnel = ${mode}. Применится после: agent-hub restart`);
+      if (mode === 'named') console.log('Для named нужен токен: agent-hub tunnel named --token <TOKEN> --url https://ваш.домен');
+      if (mode === 'quick') console.log('Внимание: quick (trycloudflare) меняет домен после перезагрузки машины. Для постоянства используйте named или publicHost.');
+      return;
+    }
     updateCfg({ [key]: /Port$/.test(key) ? Number(value) : value });
     ok(`${key} = ${value}. Применится после: agent-hub restart`);
+  },
+
+  async tunnel() {
+    const modeArg = argv[1];
+    const { normalizeTunnelMode } = await import('../src/hub/tunnel.js');
+    const { loadConfig, saveConfig } = await import('../src/config.js');
+    const mode = normalizeTunnelMode(modeArg || flag('mode') || 'named');
+    const { cfg, secrets } = loadConfig();
+    if (cfg.role !== 'hub') throw new Error('Команда tunnel только на машине хаба');
+    cfg.tunnel = mode;
+    if (has('clear-token')) secrets.tunnelToken = null;
+    const token = flag('token');
+    if (token) secrets.tunnelToken = token;
+    const url = flag('url');
+    if (url) {
+      if (!/^https:\/\/[A-Za-z0-9.-]+(?::\d{2,5})?\/?$/.test(url)) throw new Error('--url должен быть https://домен');
+    }
+    saveConfig(cfg, secrets);
+    if (url) {
+      const clean = url.replace(/\/$/, '');
+      try {
+        await action({ action: 'network', publicUrl: clean, publicHost: null });
+      } catch {
+        if (secrets.stateKey) {
+          const { readState, writeState } = await import('../src/hub/state.js');
+          const st = readState(secrets.stateKey);
+          if (!st) throw new Error('Не удалось прочитать hub-state.bin');
+          st.settings.network = { ...(st.settings.network || {}), publicUrl: clean, publicHost: st.settings.network?.publicHost || null };
+          writeState(secrets.stateKey, st);
+          ok(`HTTPS-адрес записан в state: ${clean}`);
+        }
+      }
+    }
+    ok(`Туннель: ${mode}${secrets.tunnelToken ? ' (token сохранён)' : ''}${url ? `, url ${url.replace(/\/$/, '')}` : ''}`);
+    if (mode === 'named' && !secrets.tunnelToken) console.log('Нужен --token из Cloudflare Zero Trust -> Networks -> Tunnels');
+    if (mode === 'named' && !url && !cfg.publicUrl) console.log('Нужен --url https://ваш.домен (маршрут туннеля на 127.0.0.1:47822)');
+    console.log('Применить: agent-hub restart');
   },
 
   async logs() {
@@ -414,6 +460,9 @@ const commands = {
   service install|uninstall          автозапуск
   update [--ref main]                обновиться из GitHub
   set <ключ> <значение>              изменить настройку
+  tunnel named --token T --url https://hub.example.com
+                                     постоянный Cloudflare Tunnel (рекомендуется)
+  tunnel none | tunnel quick         без туннеля | временный trycloudflare (домен плывёт)
   logs                               последние строки лога
   uninstall [--purge]                удалить автозапуск, хуки (и данные)`);
   },

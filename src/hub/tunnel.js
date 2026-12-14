@@ -71,6 +71,15 @@ export async function ensureCloudflared(customPath) {
 const TUNNEL_FILE = join(paths.home, 'tunnel.json');
 const URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/;
 
+/** Normalize legacy values: cloudflared -> quick. */
+export function normalizeTunnelMode(mode) {
+  const m = String(mode || 'none').toLowerCase();
+  if (m === 'cloudflared' || m === 'try' || m === 'quick') return 'quick';
+  if (m === 'named' || m === 'token') return 'named';
+  if (m === 'none' || m === 'off' || m === 'false') return 'none';
+  return 'none';
+}
+
 function isCloudflared(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -106,11 +115,11 @@ export function killPersistentTunnel() {
 }
 
 /**
- * Cloudflare quick tunnel to 127.0.0.1:port that runs detached from the daemon,
- * so restarting or updating the hub keeps the same public URL and agents stay connected.
- * Emits 'url' when the URL changes (cloudflared died and was restarted).
+ * Cloudflare quick tunnel (trycloudflare.com). URL is temporary: survives daemon restart
+ * while the process lives, but changes after reboot or when cloudflared dies.
+ * Prefer NamedTunnel for a stable hostname.
  */
-export class PersistentTunnel extends EventEmitter {
+export class QuickTunnel extends EventEmitter {
   constructor(port, binPath) {
     super();
     this.port = port;
@@ -118,14 +127,15 @@ export class PersistentTunnel extends EventEmitter {
     this.url = null;
     this.pid = null;
     this.watch = null;
+    this.kind = 'quick';
   }
 
   async start() {
     const prev = readTunnelFile();
-    if (prev && prev.port === this.port && URL_RE.test(prev.url || '') && isCloudflared(prev.pid)) {
+    if (prev && prev.kind !== 'named' && prev.port === this.port && URL_RE.test(prev.url || '') && isCloudflared(prev.pid)) {
       this.url = prev.url;
       this.pid = prev.pid;
-      log.info('reusing running tunnel', this.url);
+      log.info('reusing running quick tunnel', this.url);
     } else {
       if (prev && isCloudflared(prev.pid)) {
         try { process.kill(prev.pid); } catch { /* gone */ }
@@ -152,8 +162,8 @@ export class PersistentTunnel extends EventEmitter {
       const m = URL_RE.exec(readFileSync(logFile, 'utf8'));
       if (m) {
         this.url = m[0];
-        writeFileSync(TUNNEL_FILE, JSON.stringify({ pid: this.pid, port: this.port, url: this.url, started: Date.now() }));
-        log.info('tunnel url', this.url);
+        writeFileSync(TUNNEL_FILE, JSON.stringify({ kind: 'quick', pid: this.pid, port: this.port, url: this.url, started: Date.now() }));
+        log.info('quick tunnel url', this.url);
         return this.url;
       }
       if (!isCloudflared(this.pid)) break;
@@ -161,10 +171,9 @@ export class PersistentTunnel extends EventEmitter {
     throw new Error('cloudflared did not report a tunnel URL');
   }
 
-  /** Verifies the tunnel still forwards to us; replaces it if not. */
   async verify() {
     if (await waitReachable(this.url, 45_000)) return true;
-    log.warn('tunnel unreachable, starting a new one');
+    log.warn('quick tunnel unreachable, starting a new one');
     if (isCloudflared(this.pid)) {
       try { process.kill(this.pid); } catch { /* gone */ }
     }
@@ -178,7 +187,7 @@ export class PersistentTunnel extends EventEmitter {
     if (this.busy || isCloudflared(this.pid)) return;
     this.busy = true;
     try {
-      log.warn('cloudflared exited, restarting');
+      log.warn('cloudflared exited, restarting quick tunnel');
       await this.spawnNew();
       await waitReachable(this.url, 60_000);
       this.emit('url', this.url);
@@ -189,7 +198,99 @@ export class PersistentTunnel extends EventEmitter {
     }
   }
 
-  /** Detaches from the tunnel without killing it (restart / update keeps the URL). */
+  release() {
+    clearInterval(this.watch);
+  }
+}
+
+/** @deprecated alias */
+export const PersistentTunnel = QuickTunnel;
+
+/**
+ * Named Cloudflare tunnel with a fixed hostname. Requires a connector token from the
+ * Cloudflare dashboard and publicUrl (https://your.domain) that routes to this hub port.
+ * Token is passed via env, never on the command line.
+ */
+export class NamedTunnel extends EventEmitter {
+  constructor(port, binPath, { token, publicUrl }) {
+    super();
+    this.port = port;
+    this.bin = binPath;
+    this.token = token;
+    this.publicUrl = String(publicUrl || '').replace(/\/$/, '');
+    this.url = this.publicUrl;
+    this.pid = null;
+    this.watch = null;
+    this.kind = 'named';
+  }
+
+  async start() {
+    if (!this.token || this.token.length < 20) throw new Error('Для именованного туннеля нужен Cloudflare Tunnel token');
+    if (!/^https:\/\/[A-Za-z0-9.-]+(?::\d{2,5})?$/.test(this.publicUrl)) {
+      throw new Error('Для именованного туннеля укажите постоянный HTTPS-адрес панели (publicUrl)');
+    }
+    const prev = readTunnelFile();
+    if (prev?.kind === 'named' && prev.port === this.port && prev.url === this.publicUrl && isCloudflared(prev.pid)) {
+      this.pid = prev.pid;
+      log.info('reusing named tunnel', this.url);
+    } else {
+      if (prev && isCloudflared(prev.pid)) {
+        try { process.kill(prev.pid); } catch { /* gone */ }
+      }
+      await this.spawnNew();
+    }
+    this.watch = setInterval(() => this.check(), 30_000);
+    this.watch.unref();
+    return this.url;
+  }
+
+  async spawnNew() {
+    const logFile = join(paths.logs, 'cloudflared.log');
+    mkdirSync(paths.logs, { recursive: true });
+    const fd = openSync(logFile, 'w');
+    // Token only via env (never argv); dashboard route must point at http://127.0.0.1:hubPort
+    const proc = spawn(this.bin, ['tunnel', '--no-autoupdate', 'run'], {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', fd, fd],
+      env: { ...process.env, TUNNEL_TOKEN: this.token },
+    });
+    proc.unref();
+    closeSync(fd);
+    this.pid = proc.pid;
+    writeFileSync(TUNNEL_FILE, JSON.stringify({ kind: 'named', pid: this.pid, port: this.port, url: this.url, started: Date.now() }));
+    log.info('named tunnel started', this.url);
+    await new Promise((r) => setTimeout(r, 1500));
+    if (!isCloudflared(this.pid)) throw new Error('cloudflared named tunnel exited immediately; проверьте token и маршрут в Cloudflare');
+    return this.url;
+  }
+
+  async verify() {
+    if (await waitReachable(this.url, 45_000)) return true;
+    log.warn('named tunnel unreachable, restarting connector');
+    if (isCloudflared(this.pid)) {
+      try { process.kill(this.pid); } catch { /* gone */ }
+    }
+    await this.spawnNew();
+    await waitReachable(this.url, 60_000);
+    this.emit('url', this.url);
+    return false;
+  }
+
+  async check() {
+    if (this.busy || isCloudflared(this.pid)) return;
+    this.busy = true;
+    try {
+      log.warn('named cloudflared exited, restarting');
+      await this.spawnNew();
+      this.emit('url', this.url);
+    } catch (e) {
+      log.error('named tunnel restart failed', e.message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
   release() {
     clearInterval(this.watch);
   }

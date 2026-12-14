@@ -31,7 +31,8 @@ flowchart LR
 | `src/hub/state.js` | Состояние хаба (AES-256-GCM), аудит-цепочка, статистика |
 | `src/hub/auth.js`, `http.js`, `api.js` | Вход по ключу, сессии, заголовки, роутер, API |
 | `src/hub/bot.js` | Telegram-бот (необязательный) |
-| `src/hub/tunnel.js` | Загрузка cloudflared с проверкой SHA256, постоянный процесс туннеля |
+| `src/hub/tunnel.js` | cloudflared (SHA256), режимы named / quick |
+| `src/chat-scan.js` | Импорт существующих чатов Cursor / Grok Build |
 | `hooks/hub-hook.js` | Тонкий хук: stdin -> локальный демон -> stdout, fail open |
 | `web/` | SPA и Mini App: Preact + htm, marked, DOMPurify, highlight.js, всё локально в `web/vendor` |
 
@@ -74,11 +75,13 @@ flowchart LR
 Хаб собирает список адресов для агентов в таком порядке:
 
 1. `ws://<publicHost>:<gatewayPort>` - если в настройках задан прямой адрес. Шлюз слушает `0.0.0.0:<gatewayPort>` и отдаёт только `/node`, на всё остальное - 404.
-2. `publicUrl` - свой HTTPS-адрес, если задан.
-3. адрес туннеля Cloudflare (`wss://...trycloudflare.com`).
+2. `publicUrl` - постоянный HTTPS-адрес (свой прокси или named Cloudflare Tunnel).
+3. адрес quick-туннеля (`wss://...trycloudflare.com`) - только если включён режим `quick`.
 4. `ws://127.0.0.1:<hubPort>` - если ничего другого нет (только для этой машины).
 
-Туннель запускается отдельным процессом и переживает перезапуски демона (`~/.agent-hub/tunnel.json`), но после перезагрузки машины хаба адрес меняется. При любом изменении хаб рассылает подключённым агентам `endpoints`; агент объединяет списки и пробует адреса по очереди.
+Режимы туннеля (`cfg.tunnel`): `none` (по умолчанию), `named` (постоянный hostname + `secrets.tunnelToken`), `quick` (бывший `cloudflared` / trycloudflare). Named-коннектор и quick-процесс живут в `~/.agent-hub/tunnel.json` и переживают рестарт демона; у quick домен всё равно меняется после перезагрузки ОС. При смене endpoints хаб пушит список подключённым агентам.
+
+Существующие чаты Cursor / Grok Build сканируются на каждой машине (`src/chat-scan.js`: `~/.grok/agent-host-daemon/sessions` и `~/.cursor/projects/*/agent-transcripts`) и один раз заливаются в хаб при подключении агента.
 
 ## Вход в панель
 

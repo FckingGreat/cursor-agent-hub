@@ -28,8 +28,8 @@ const DEFAULTS = {
   hubPort: 47822, // panel + /node, loopback only (exposed through the tunnel)
   gatewayPort: 47823, // optional direct /node listener for agents on other machines
   publicHost: null, // host or IP other machines can reach directly; enables the gateway on 0.0.0.0
-  tunnel: 'cloudflared', // 'cloudflared' | 'none'
-  publicUrl: null, // fixed https URL of the panel when you run your own proxy
+  tunnel: 'none', // 'none' | 'named' | 'quick' (legacy alias: cloudflared)
+  publicUrl: null, // fixed https URL of the panel (required for named tunnel)
   telegramApiBase: 'https://api.telegram.org',
   // node only
   hubId: null,
@@ -116,6 +116,7 @@ export function loadConfig() {
   const secrets = {
     stateKey: s.stateKey ? unb64u(s.stateKey) : null,
     nodeKey: s.nodeKey ? unb64u(s.nodeKey) : null,
+    tunnelToken: typeof s.tunnelToken === 'string' && s.tunnelToken ? s.tunnelToken : null,
   };
   return { cfg, secrets };
 }
@@ -127,6 +128,7 @@ export function saveConfig(cfg, secrets) {
     secrets: protect(JSON.stringify({
       stateKey: secrets.stateKey ? b64u(secrets.stateKey) : null,
       nodeKey: secrets.nodeKey ? b64u(secrets.nodeKey) : null,
+      tunnelToken: secrets.tunnelToken || null,
     })),
   };
   writeSecureFile(paths.config, JSON.stringify(payload, null, 2));

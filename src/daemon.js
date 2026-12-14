@@ -87,6 +87,11 @@ export class Daemon {
         hub.store.mutate((s) => { s.telegram.approveLogins = !!body.value; });
         hub.store.audit('telegram_settings', 'cli', { approveLogins: !!body.value });
         return { ok: true };
+      case 'network':
+        await hub.setNetwork({ publicHost: body.publicHost ?? hub.net.publicHost, publicUrl: body.publicUrl ?? hub.net.publicUrl }, 'cli');
+        return { ok: true, url: hub.url, endpoints: hub.endpoints() };
+      case 'tunnel':
+        return hub.setTunnel({ mode: body.mode, token: body.token, clearToken: body.clearToken }, 'cli');
       default:
         return { error: 'unknown action' };
     }
@@ -114,7 +119,7 @@ export class Daemon {
         await sleep(60_000);
         continue;
       }
-      const hub = new Hub({ cfg: this.cfg, store });
+      const hub = new Hub({ cfg: this.cfg, store, secrets: this.secrets, persist: () => this.saveCfg() });
       try {
         await hub.start();
       } catch (e) {
