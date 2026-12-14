@@ -1,4 +1,4 @@
-import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.mjs';
+import { html, render, useState, useEffect, useMemo, useRef, useCallback, createContext, useContext } from './vendor/preact-htm.mjs';
 import { api, setCsrf, getCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive, markResumeGrace } from './api.js';
 import { renderMarkdown, codeBlockHtml, sanitizeHtml, lineDiff } from './md.js';
 import { tg } from './tg.js';
@@ -94,13 +94,19 @@ function useLive() {
   }
 })();
 
+/** When false, skip store subscriptions so frozen (hidden) tabs do not re-render. */
+const TabActive = createContext(true);
+
 function useStore() {
+  const active = useContext(TabActive);
   const [, force] = useState(0);
   useEffect(() => {
+    if (!active) return undefined;
     const f = () => force((x) => x + 1);
     store.subs.add(f);
+    force((x) => x + 1); // refresh once when tab becomes active again
     return () => store.subs.delete(f);
-  }, []);
+  }, [active]);
   return store;
 }
 async function refreshState() {
@@ -1642,14 +1648,20 @@ function Agents() {
 }
 
 // ============ security ============
+let securityCache = null;
 function Security() {
   const { data } = useStore();
-  const [sec, setSec] = useState(null);
-  const load = () => api('/api/security').then(setSec).catch((e) => toast(e.message, 'error'));
+  const [sec, setSec] = useState(securityCache);
+  const load = () => api('/api/security').then((s) => { securityCache = s; setSec(s); }).catch((e) => toast(e.message, 'error'));
   useEffect(() => {
     load();
   }, []);
-  if (!sec) return html`<div class="page"><div class="skeleton"></div></div>`;
+  // Always paint chrome first — empty .skeleton on #0a0a0b reads as a black screen
+  if (!sec) return html`<div class="page">
+    <div class="list-head"><h2>Безопасность</h2></div>
+    <p class="hint page-hint">Загружаю сессии и журнал…</p>
+    <div class="skeleton"></div><div class="skeleton"></div>
+  </div>`;
   const act = (path, body, msg) => api(path, body).then(() => { toast(msg); load(); }).catch((e) => toast(e.message, 'error'));
   const resetKey = async () => {
     if (!(await prompt({ title: 'Выпустить новый ключ доступа?', text: 'Старый ключ сразу перестанет работать, все сессии и запомненные устройства будут сброшены. Новый ключ покажем один раз.', danger: true, ok: 'Выпустить' }))) return;
@@ -1917,6 +1929,53 @@ function useMobile() {
   return m;
 }
 
+/**
+ * Keep inactive tab DOM alive. TabActive=false unsubscribes useStore so frozen
+ * panes do not re-render on every WS tick (that was the old keep-alive lag).
+ * Cached children while hidden stop parent Shell re-renders from diffing them.
+ */
+function FrozenTab({ show, list, children }) {
+  const cache = useRef(children);
+  if (show) cache.current = children;
+  return html`<div class=${`tab-layer ${show ? (list ? 'list-on' : 'on') : ''}`} aria-hidden=${!show}>
+    <${TabActive.Provider} value=${show}>${show ? children : cache.current}</${TabActive.Provider}>
+  </div>`;
+}
+
+function mobileTabKey(route) {
+  const v = route.view;
+  if (v === 'folder') return `folder:${route.id || ''}`;
+  if (v === 'project') return `project:${route.id || ''}`;
+  if (v === 'security') return 'security';
+  if (v === 'settings') return 'settings';
+  if (v === 'agents') return 'agents';
+  if (v === 'folders') return 'folders';
+  if (v === 'chats' || v === 'chat') return 'chats';
+  return 'home';
+}
+
+/** Root tabs always mounted; folder/project panes mount on first visit. */
+function MobilePanes({ route }) {
+  const key = mobileTabKey(route);
+  const visited = useRef(new Set(['home']));
+  visited.current.add(key);
+  const keys = [...visited.current];
+  const isList = (k) => k === 'chats' || k.startsWith('folder:') || k.startsWith('project:');
+  return html`<div class="tab-host">${keys.map((k) => {
+    const show = k === key;
+    let child = null;
+    if (k === 'home') child = html`<${OverviewLite} />`;
+    else if (k === 'chats') child = html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
+    else if (k === 'folders') child = html`<${FoldersMobile} />`;
+    else if (k === 'agents') child = html`<${Agents} />`;
+    else if (k === 'settings') child = html`<${Settings} />`;
+    else if (k === 'security') child = html`<${Security} />`;
+    else if (k.startsWith('folder:')) child = html`<${AgentsList} folderId=${k.slice(7) || null} projectId=${null} activeId=${null} />`;
+    else if (k.startsWith('project:')) child = html`<${AgentsList} folderId=${null} projectId=${k.slice(8) || null} activeId=${null} />`;
+    return html`<${FrozenTab} key=${k} show=${show} list=${isList(k)}>${child}</${FrozenTab}>`;
+  })}</div>`;
+}
+
 // ============ shell ============
 function Shell() {
   const { data } = useStore();
@@ -1956,19 +2015,10 @@ function Shell() {
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
-  // Mobile: mount ONLY the active tab (keep-alive re-rendered hidden heavy trees and made lag worse)
+  // Mobile: frozen keep-alive — never blank the body between tabs
   if (mobile && !chat) {
-    let pane;
-    if (v === 'folders') pane = html`<${FoldersMobile} />`;
-    else if (v === 'folder' || v === 'project') {
-      pane = html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />`;
-    } else if (v === 'chats') pane = html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
-    else if (v === 'agents') pane = html`<${Agents} />`;
-    else if (v === 'security') pane = html`<${Security} />`;
-    else if (v === 'settings') pane = html`<${Settings} />`;
-    else pane = html`<${OverviewLite} />`;
     return html`<div class=${`layout ${showList ? 'with-list' : ''} ${v === 'folder' ? 'folder-view' : ''}`}>
-      <div class="content"><div class="body">${pane}</div></div>
+      <div class="content"><div class="body"><${MobilePanes} route=${route} /></div></div>
       <${BottomNav} route=${route} />
       <${Palette} />
     </div>`;
