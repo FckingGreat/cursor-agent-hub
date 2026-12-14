@@ -51,8 +51,15 @@ const store = {
   live: false,
   subs: new Set(),
   set(patch) {
+    // live-only updates must not rebuild the whole Shell (black flash on iPhone)
+    if (patch && Object.keys(patch).length === 1 && 'live' in patch) {
+      this.live = patch.live;
+      liveBus.forEach((f) => f(this.live));
+      return;
+    }
     Object.assign(this, patch);
     this.subs.forEach((f) => f());
+    if ('live' in (patch || {})) liveBus.forEach((f) => f(this.live));
   },
   upsertAgent(a) {
     if (!this.data || !a) return;
@@ -61,6 +68,16 @@ const store = {
     else this.data.agents.push(a);
   },
 };
+const liveBus = new Set();
+function useLive() {
+  const [live, setLive] = useState(store.live);
+  useEffect(() => {
+    const f = (v) => setLive(v);
+    liveBus.add(f);
+    return () => liveBus.delete(f);
+  }, []);
+  return live;
+}
 
 // Hydrate before first paint so Safari/PWA tab resume never flashes the boot spinner
 (() => {
@@ -536,7 +553,8 @@ async function createFolder(parentId = null) {
 }
 
 function Sidebar({ route }) {
-  const { data, live } = useStore();
+  const { data } = useStore();
+  const live = useLive();
   const folders = data.folders;
   const loose = data.projects.filter((p) => !p.folderId || !folders.some((f) => f.id === p.folderId));
   const waiting = data.agents.filter((a) => a.status === 'waiting').length;
@@ -1303,6 +1321,12 @@ function Overview() {
   const { data } = useStore();
   const A = useActivity(data.activity);
   const [range, setRange] = useState('24h');
+  // Heavy charts after first paint — avoids black frame when opening Обзор on iPhone
+  const [charts, setCharts] = useState(false);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setCharts(true));
+    return () => cancelAnimationFrame(id);
+  }, []);
   const by = (s) => data.agents.filter((a) => a.status === s);
   const waiting = by('waiting');
   const nodes = data.nodes.filter((n) => !n.revoked);
@@ -1310,7 +1334,7 @@ function Overview() {
   const today = dayStart(Date.now());
   const todayN = A.sum(today, Date.now() + HOUR);
   const yesterdayN = A.sum(today - DAY, Date.now() - DAY + 1);
-  const pts = rangeSeries(A, range);
+  const pts = charts ? rangeSeries(A, range) : [];
   const totalRange = pts.reduce((s, p) => s + p.a + p.b, 0);
   const ranges = [['24h', '24 ч', 2], ['7d', '7 дней', 4], ['14d', '14 дней', 1]];
   return html`<div class="page"><div class="ov">
@@ -1333,7 +1357,7 @@ function Overview() {
       <div class="card-head"><span class="card-title">Ждут вашего ответа</span><span class="count warn">${waiting.length}</span></div>
       <div class="cards">${waiting.map((a) => html`<${AgentCard} a=${a} key=${a.id} />`)}</div></div>` : null}
     <${ProjectCards} data=${data} />
-    <div class="ov-row2">
+    ${charts ? html`<div class="ov-row2">
       <div class="card card-pad">
         <div class="card-head"><span class="card-title">Активность агентов</span>
           <div class="seg-mini">${ranges.map(([k, l]) => html`<button class=${`mini-btn ${range === k ? 'on' : ''}`} onClick=${() => setRange(k)}>${l}</button>`)}</div></div>
@@ -1347,7 +1371,7 @@ function Overview() {
       <${RecentList} data=${data} />
       <${Flow} data=${data} />
       <${Heatmap} A=${A} />
-    </div>
+    </div>` : html`<div class="skeleton" style=${{ height: '180px', margin: '12px 0' }}></div>`}
   </div></div>`;
 }
 
@@ -1831,10 +1855,29 @@ function Palette() {
     </div></div>`;
 }
 
+function useMobile() {
+  const [m, setM] = useState(() => matchMedia('(max-width: 900px)').matches);
+  useEffect(() => {
+    const mq = matchMedia('(max-width: 900px)');
+    const f = () => setM(mq.matches);
+    mq.addEventListener?.('change', f);
+    return () => mq.removeEventListener?.('change', f);
+  }, []);
+  return m;
+}
+
 // ============ shell ============
 function Shell() {
   const { data } = useStore();
   const route = useRoute();
+  const mobile = useMobile();
+  // Keep bottom-nav panes mounted so tab switches don't rebuild the tree (black flash on iPhone)
+  const [seen, setSeen] = useState(() => new Set([route.view === 'home' || !route.view ? 'home' : (
+    ['chats', 'chat'].includes(route.view) ? 'chats'
+      : ['folders', 'folder', 'project'].includes(route.view) ? 'folders'
+        : ['settings', 'security'].includes(route.view) ? 'settings'
+          : route.view === 'agents' ? 'agents' : 'home'
+  )]));
   useEffect(() => {
     const stop = connectLive((m) => {
       if (m.type === 'live') return store.set({ live: m.online });
@@ -1859,18 +1902,44 @@ function Shell() {
       }
       return undefined;
     }, () => {
-      // Soft logout — never location.reload() (iOS tab switch used to leave an endless boot spinner)
       store.set({ live: false });
       notifyUnauthorized();
     });
     return stop;
   }, []);
 
-  // Keep last-known UI while state revalidates — never flash a spinner on iOS tab resume
   if (!data) return html`<div class="boot"><${Logo} s=${40} /></div>`;
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
+  const tab = chat || v === 'chats' ? 'chats'
+    : v === 'folder' || v === 'project' || v === 'folders' ? 'folders'
+      : v === 'settings' || v === 'security' ? 'settings'
+        : v === 'agents' ? 'agents'
+          : 'home';
+  useEffect(() => {
+    setSeen((prev) => (prev.has(tab) ? prev : new Set(prev).add(tab)));
+  }, [tab]);
+
+  if (mobile && !chat) {
+    return html`<div class=${`layout ${showList ? 'with-list' : ''} ${v === 'folder' ? 'folder-view' : ''}`}>
+      <div class="content">
+        <div class="body m-panes">
+          <div class=${`m-pane ${tab === 'home' ? 'on' : ''}`}>${seen.has('home') ? html`<${Overview} />` : null}</div>
+          <div class=${`m-pane list-pane ${tab === 'chats' ? 'on' : ''}`}>${seen.has('chats') ? html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />` : null}</div>
+          <div class=${`m-pane ${tab === 'folders' && v === 'folders' ? 'on' : ''}`}>${seen.has('folders') ? html`<${FoldersMobile} />` : null}</div>
+          <div class=${`m-pane list-pane ${tab === 'folders' && (v === 'folder' || v === 'project') ? 'on' : ''}`}>
+            ${seen.has('folders') ? html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />` : null}
+          </div>
+          <div class=${`m-pane ${tab === 'agents' ? 'on' : ''}`}>${seen.has('agents') ? html`<${Agents} />` : null}</div>
+          <div class=${`m-pane ${tab === 'settings' ? 'on' : ''}`}>${seen.has('settings') ? (v === 'security' ? html`<${Security} />` : html`<${Settings} />`) : null}</div>
+        </div>
+      </div>
+      <${BottomNav} route=${route} />
+      <${Palette} />
+    </div>`;
+  }
+
   let main;
   if (chat) main = html`<${ChatView} id=${route.id} />`;
   else if (v === 'folder') main = html`<${FolderInfo} id=${route.id} />`;
