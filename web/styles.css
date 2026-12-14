@@ -668,23 +668,7 @@ select.inline { width: auto; max-width: 100%; padding: 2px 26px 2px 8px; border-
   .status-dot.st-working, .status-dot.st-waiting { animation: none; box-shadow: none; }
   .msg { animation: none; }
   .ov-head .ov-actions .btn:nth-child(n+3) { display: none; }
-  /*
-   * Keep every visited tab mounted. Hide with translate3d (not display/visibility/
-   * content-visibility) so iOS WebKit keeps GPU tiles — those other modes paint
-   * black for 1–2s when the tab becomes active again.
-   */
-  .tab-host { position: relative; min-height: 100dvh; overflow: hidden; }
-  .tab-layer {
-    position: absolute; left: 0; right: 0; top: 0; width: 100%;
-    transform: translate3d(120%, 0, 0);
-    pointer-events: none; z-index: 0;
-  }
-  .tab-layer.on, .tab-layer.list-on {
-    position: relative;
-    transform: none;
-    pointer-events: auto; z-index: 1;
-  }
-  .tab-layer.list-on { display: flex; flex-direction: column; min-height: 100dvh; }
+  .body { background: var(--bg); min-height: 100dvh; }
   .tab { display: grid; justify-items: center; gap: 1px; font-size: .68em; color: var(--muted); padding: 5px 8px; border-radius: 14px; flex: 1; }
   .tab.active { color: var(--text); background: var(--elev-2); }
   .tab.active .ico { color: var(--accent); }

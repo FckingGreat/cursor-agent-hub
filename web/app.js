@@ -1,4 +1,4 @@
-import { html, render, useState, useEffect, useMemo, useRef, useCallback, createContext, useContext } from './vendor/preact-htm.mjs';
+import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.mjs';
 import { api, setCsrf, getCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive, markResumeGrace } from './api.js';
 import { renderMarkdown, codeBlockHtml, sanitizeHtml, lineDiff } from './md.js';
 import { tg } from './tg.js';
@@ -94,19 +94,13 @@ function useLive() {
   }
 })();
 
-/** When false, skip store subscriptions so frozen (hidden) tabs do not re-render. */
-const TabActive = createContext(true);
-
 function useStore() {
-  const active = useContext(TabActive);
   const [, force] = useState(0);
   useEffect(() => {
-    if (!active) return undefined;
     const f = () => force((x) => x + 1);
     store.subs.add(f);
-    force((x) => x + 1); // refresh once when tab becomes active again
     return () => store.subs.delete(f);
-  }, [active]);
+  }, []);
   return store;
 }
 async function refreshState() {
@@ -192,14 +186,26 @@ const isMobile = () => matchMedia('(max-width: 900px)').matches;
 function useRoute() {
   const [r, setR] = useState(location.hash || '#/');
   useEffect(() => {
-    const f = () => setR(location.hash || '#/');
+    // Coalesce rapid tab taps into one paint (spam-click was locking iPhone for seconds)
+    let raf = 0;
+    const f = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setR(location.hash || '#/');
+      });
+    };
     addEventListener('hashchange', f);
-    return () => removeEventListener('hashchange', f);
+    return () => {
+      cancelAnimationFrame(raf);
+      removeEventListener('hashchange', f);
+    };
   }, []);
   const parts = r.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
   return { view: parts[0] || 'home', id: parts[1] || null };
 }
 const go = (h) => {
+  if ((location.hash || '#/') === h) return;
   location.hash = h;
 };
 
@@ -1118,6 +1124,7 @@ function rangeSeries(A, range) {
 
 function LineChart({ points, every }) {
   const [hover, setHover] = useState(null);
+  const mobile = isMobile();
   if (!points.length) return null;
   const W = 1000;
   const H = 200;
@@ -1137,9 +1144,9 @@ function LineChart({ points, every }) {
   const left = (x(i) / W) * 100;
   const top = (y(points[i].b) / H) * 100;
   const ticks = points.map((p, k) => ({ k, t: p.tick })).filter(({ k }) => k % every === 0);
+  // No touch hover on phone — touchmove re-renders the whole SVG every frame
   return html`
-    <div class="chart-wrap" onMouseMove=${(e) => pick(e.clientX, e.currentTarget)} onMouseLeave=${() => setHover(null)}
-      onTouchMove=${(e) => pick(e.touches[0].clientX, e.currentTarget)} onTouchEnd=${() => setHover(null)}>
+    <div class="chart-wrap" onMouseMove=${mobile ? undefined : (e) => pick(e.clientX, e.currentTarget)} onMouseLeave=${mobile ? undefined : () => setHover(null)}>
       <svg viewBox=${`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
         <defs><linearGradient id="areaA" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" style=${{ stopColor: 'var(--line-a)', stopOpacity: 0.16 }} /><stop offset="1" style=${{ stopColor: 'var(--line-a)', stopOpacity: 0 }} />
@@ -1334,54 +1341,8 @@ function Heatmap({ A }) {
   </div>`;
 }
 
-/** Phone overview: no charts/SVG — those were freezing tab switches on iPhone. */
-function OverviewLite() {
-  const { data } = useStore();
-  const A = useActivity(data.activity);
-  const waiting = data.agents.filter((a) => a.status === 'waiting');
-  const working = data.agents.filter((a) => a.status === 'working').length;
-  const nodes = data.nodes.filter((n) => !n.revoked);
-  const online = nodes.filter((n) => n.online).length;
-  const today = dayStart(Date.now());
-  const todayN = A.sum(today, Date.now() + HOUR);
-  const yesterdayN = A.sum(today - DAY, Date.now() - DAY + 1);
-  const recent = [...data.agents].sort((a, b) => b.lastActivity - a.lastActivity).slice(0, 8);
-  return html`<div class="page"><div class="ov">
-    <div class="m-top"><${Logo} /><b>Agent Hub</b><span class="grow"></span><button class="icon-btn" onClick=${openPalette} title="Поиск"><${Icon} n="search" /></button></div>
-    <section class="ov-head">
-      <span class="ov-label">Активность за сегодня</span>
-      <div class="big">${fmt(todayN)} <small>${plural(todayN, ['событие', 'события', 'событий'])}</small><${Delta} v=${pct(todayN, yesterdayN)} /></div>
-      <div class="ov-sub">
-        <span><span class="status-dot st-working"></span>Работают: <b>${working}</b></span>
-        <span><span class="status-dot st-waiting"></span>Ждут: <b>${waiting.length}</b></span>
-        <span><${Icon} n="server" s=${14} />В сети: <b>${online}/${nodes.length}</b></span>
-      </div>
-      <div class="ov-actions">
-        <button class="btn primary sm" onClick=${() => connectAgent()}><${Icon} n="plug" s=${15} /> Подключить агента</button>
-        <a class="btn sm" href="#/chats"><${Icon} n="arrowUR" s=${15} /> Все чаты</a>
-      </div>
-    </section>
-    ${waiting.length ? html`<div class="card card-pad waiting-card">
-      <div class="card-head"><span class="card-title">Ждут вашего ответа</span><span class="count warn">${waiting.length}</span></div>
-      <div class="cards">${waiting.map((a) => html`<${AgentCard} a=${a} lite key=${a.id} />`)}</div></div>` : null}
-    <div class="card card-pad">
-      <div class="card-head"><span class="card-title">Последние чаты</span><a class="mini-btn" href="#/chats">Все</a></div>
-      <div class="act-list">${recent.length ? recent.map((a) => {
-        const st = STATUS[a.status] || STATUS.idle;
-        const p = data.projects.find((x) => x.id === a.projectId);
-        return html`<a class="act-item" href=${chatHref(a.id)} key=${a.id}>
-          <span class=${`status-dot ${st.cls}`}></span>
-          <span class="grow min0"><b class="ellipsis">${a.title || 'Новый чат'}</b><small class="ellipsis">${p?.name || 'проект'}</small></span>
-          <small class="muted">${ago(a.lastActivity)}</small>
-        </a>`;
-      }) : html`<div class="empty"><p>Чатов пока нет.</p></div>`}</div>
-    </div>
-  </div></div>`;
-}
-
 function Overview() {
   const { data } = useStore();
-  if (isMobile()) return html`<${OverviewLite} />`;
   const A = useActivity(data.activity);
   const [range, setRange] = useState('24h');
   const by = (s) => data.agents.filter((a) => a.status === s);
@@ -1929,54 +1890,20 @@ function useMobile() {
   return m;
 }
 
-/**
- * Keep inactive tab DOM alive. TabActive=false unsubscribes useStore so frozen
- * panes do not re-render on every WS tick (that was the old keep-alive lag).
- * Cached children while hidden stop parent Shell re-renders from diffing them.
- */
-function FrozenTab({ show, list, children }) {
-  const cache = useRef(children);
-  if (show) cache.current = children;
-  return html`<div class=${`tab-layer ${show ? (list ? 'list-on' : 'on') : ''}`} aria-hidden=${!show}>
-    <${TabActive.Provider} value=${show}>${show ? children : cache.current}</${TabActive.Provider}>
-  </div>`;
-}
-
-function mobileTabKey(route) {
-  const v = route.view;
-  if (v === 'folder') return `folder:${route.id || ''}`;
-  if (v === 'project') return `project:${route.id || ''}`;
-  if (v === 'security') return 'security';
-  if (v === 'settings') return 'settings';
-  if (v === 'agents') return 'agents';
-  if (v === 'folders') return 'folders';
-  if (v === 'chats' || v === 'chat') return 'chats';
-  return 'home';
-}
-
-/** Root tabs always mounted; folder/project panes mount on first visit. */
-function MobilePanes({ route }) {
-  const key = mobileTabKey(route);
-  const visited = useRef(new Set(['home']));
-  visited.current.add(key);
-  const keys = [...visited.current];
-  const isList = (k) => k === 'chats' || k.startsWith('folder:') || k.startsWith('project:');
-  return html`<div class="tab-host">${keys.map((k) => {
-    const show = k === key;
-    let child = null;
-    if (k === 'home') child = html`<${OverviewLite} />`;
-    else if (k === 'chats') child = html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
-    else if (k === 'folders') child = html`<${FoldersMobile} />`;
-    else if (k === 'agents') child = html`<${Agents} />`;
-    else if (k === 'settings') child = html`<${Settings} />`;
-    else if (k === 'security') child = html`<${Security} />`;
-    else if (k.startsWith('folder:')) child = html`<${AgentsList} folderId=${k.slice(7) || null} projectId=${null} activeId=${null} />`;
-    else if (k.startsWith('project:')) child = html`<${AgentsList} folderId=${null} projectId=${k.slice(8) || null} activeId=${null} />`;
-    return html`<${FrozenTab} key=${k} show=${show} list=${isList(k)}>${child}</${FrozenTab}>`;
-  })}</div>`;
-}
-
 // ============ shell ============
+function mobilePane(route) {
+  const v = route.view;
+  if (v === 'folders') return html`<${FoldersMobile} />`;
+  if (v === 'folder' || v === 'project') {
+    return html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />`;
+  }
+  if (v === 'chats') return html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
+  if (v === 'agents') return html`<${Agents} />`;
+  if (v === 'security') return html`<${Security} />`;
+  if (v === 'settings') return html`<${Settings} />`;
+  return html`<${Overview} />`;
+}
+
 function Shell() {
   const { data } = useStore();
   const route = useRoute();
@@ -2015,10 +1942,10 @@ function Shell() {
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
-  // Mobile: frozen keep-alive — never blank the body between tabs
+  // Mobile: one pane only — no keep-alive / GPU layers (those froze iPhone on spam taps)
   if (mobile && !chat) {
     return html`<div class=${`layout ${showList ? 'with-list' : ''} ${v === 'folder' ? 'folder-view' : ''}`}>
-      <div class="content"><div class="body"><${MobilePanes} route=${route} /></div></div>
+      <div class="content"><div class="body">${mobilePane(route)}</div></div>
       <${BottomNav} route=${route} />
       <${Palette} />
     </div>`;
