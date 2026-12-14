@@ -105,22 +105,136 @@ function pidAlive(pid) {
   }
 }
 
+/** Force-kill a process (and its tree on Windows). Soft kill left orphans holding ports. */
+function killPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true });
+    } else {
+      try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** PIDs that currently listen on TCP ports (best-effort). */
+function pidsListeningOn(ports) {
+  const want = new Set((ports || []).map(Number).filter((p) => p > 0 && p < 65536));
+  if (!want.size) return [];
+  const found = new Set();
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of out.split(/\r?\n/)) {
+        if (!/LISTENING/i.test(line)) continue;
+        const m = /:(\d+)\s+.*LISTENING\s+(\d+)\s*$/i.exec(line.trim());
+        if (!m) continue;
+        const port = Number(m[1]);
+        const pid = Number(m[2]);
+        if (want.has(port) && pid > 0 && pid !== process.pid) found.add(pid);
+      }
+    } else {
+      for (const port of want) {
+        try {
+          const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          for (const part of out.split(/\s+/)) {
+            const pid = Number(part);
+            if (pid > 0 && pid !== process.pid) found.add(pid);
+          }
+        } catch { /* lsof missing or nothing listening */ }
+      }
+    }
+  } catch { /* ignore */ }
+  return [...found];
+}
+
+function configuredPorts() {
+  const ports = new Set();
+  try {
+    if (existsSync(paths.local)) {
+      const j = JSON.parse(readFileSync(paths.local, 'utf8'));
+      if (j?.port) ports.add(Number(j.port));
+    }
+  } catch { /* ignore */ }
+  try {
+    if (hasConfig()) {
+      const { cfg } = loadConfig();
+      for (const p of [cfg.localPort, cfg.hubPort, cfg.gatewayPort]) if (p) ports.add(Number(p));
+    }
+  } catch { /* ignore */ }
+  if (!ports.size) ports.add(47821);
+  return [...ports];
+}
+
+async function waitPortsFree(ports, ms = 8000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (!pidsListeningOn(ports).length) return true;
+    await sleep(200);
+  }
+  return !pidsListeningOn(ports).length;
+}
+
 function stopDaemon() {
   let stopped = false;
   for (const f of [PID_FILE, CHILD_PID_FILE]) {
     if (!existsSync(f)) continue;
     const pid = Number(readFileSync(f, 'utf8'));
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && pidAlive(pid)) {
-      try {
-        process.kill(pid);
-        stopped = true;
-      } catch {
-        /* gone */
-      }
-    }
+    if (killPid(pid)) stopped = true;
     rmSync(f, { force: true });
   }
+  // Reclaim ports even if pid files were stale/missing (the usual Windows EADDRINUSE mess)
+  for (const pid of pidsListeningOn(configuredPorts())) {
+    if (killPid(pid)) stopped = true;
+  }
   return stopped;
+}
+
+/** Detached Windows/Linux start when Task Scheduler / service is missing or broken. */
+function spawnDetachedDaemon() {
+  const child = spawn(process.execPath, [process.argv[1], 'start', '--supervise'], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: process.env,
+  });
+  child.unref();
+  writeFileSync(PID_FILE, String(child.pid));
+  return child.pid;
+}
+
+async function startViaServiceOrSpawn() {
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('schtasks', ['/Run', '/TN', 'AgentHub'], { stdio: 'ignore', windowsHide: true });
+      return 'task';
+    } catch {
+      spawnDetachedDaemon();
+      return 'spawn';
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('launchctl', ['kickstart', '-k', `gui/${os.userInfo().uid}/com.agent-hub.daemon`], { stdio: 'ignore' });
+      return 'launchd';
+    } catch {
+      spawnDetachedDaemon();
+      return 'spawn';
+    }
+  }
+  try {
+    execFileSync('systemctl', ['--user', 'restart', 'agent-hub.service'], { stdio: 'ignore' });
+    return 'systemd';
+  } catch {
+    spawnDetachedDaemon();
+    return 'spawn';
+  }
 }
 
 function printKeyBlock(key, url, links = []) {
@@ -189,7 +303,16 @@ const commands = {
     const stop = () => process.exit(0);
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
-    await d.run();
+    try {
+      await d.run();
+    } catch (e) {
+      if (!/EADDRINUSE/i.test(e.message || '')) throw e;
+      // Stale process still holds the port after a bad restart — reclaim and retry once
+      stopDaemon();
+      await waitPortsFree(configuredPorts(), 10_000);
+      const d2 = new Daemon();
+      await d2.run();
+    }
     return undefined;
   },
 
@@ -234,13 +357,15 @@ const commands = {
 
   async stop() {
     try {
-      if (process.platform === 'win32') execFileSync('schtasks', ['/End', '/TN', 'AgentHub'], { stdio: 'ignore' });
+      if (process.platform === 'win32') execFileSync('schtasks', ['/End', '/TN', 'AgentHub'], { stdio: 'ignore', windowsHide: true });
       else if (process.platform === 'darwin') execFileSync('launchctl', ['unload', join(os.homedir(), 'Library', 'LaunchAgents', 'com.agent-hub.daemon.plist')], { stdio: 'ignore' });
       else execFileSync('systemctl', ['--user', 'stop', 'agent-hub.service'], { stdio: 'ignore' });
     } catch {
       /* service not installed */
     }
-    ok(stopDaemon() ? 'Демон остановлен' : 'Демон остановлен или не был запущен');
+    const killed = stopDaemon();
+    await waitPortsFree(configuredPorts(), 5000);
+    ok(killed ? 'Демон остановлен' : 'Демон остановлен или не был запущен');
     if (has('tunnel')) {
       const { killPersistentTunnel } = await import('../src/hub/tunnel.js');
       killPersistentTunnel();
@@ -249,16 +374,30 @@ const commands = {
   },
 
   async restart() {
+    try {
+      if (process.platform === 'win32') execFileSync('schtasks', ['/End', '/TN', 'AgentHub'], { stdio: 'ignore', windowsHide: true });
+      else if (process.platform === 'darwin') execFileSync('launchctl', ['unload', join(os.homedir(), 'Library', 'LaunchAgents', 'com.agent-hub.daemon.plist')], { stdio: 'ignore' });
+      else execFileSync('systemctl', ['--user', 'stop', 'agent-hub.service'], { stdio: 'ignore' });
+    } catch { /* no service */ }
     stopDaemon();
-    await sleep(800);
-    if (process.platform === 'win32') {
-      execFileSync('schtasks', ['/Run', '/TN', 'AgentHub'], { stdio: 'ignore' });
-    } else if (process.platform === 'darwin') {
-      execFileSync('launchctl', ['kickstart', '-k', `gui/${os.userInfo().uid}/com.agent-hub.daemon`], { stdio: 'inherit' });
-    } else {
-      execFileSync('systemctl', ['--user', 'restart', 'agent-hub.service'], { stdio: 'inherit' });
+    const ports = configuredPorts();
+    if (!(await waitPortsFree(ports, 10_000))) {
+      // Last resort: kill whoever still sits on our ports
+      for (const pid of pidsListeningOn(ports)) killPid(pid);
+      await waitPortsFree(ports, 5000);
     }
-    ok('Демон перезапущен');
+    const via = await startViaServiceOrSpawn();
+    const st = await waitDaemon(45_000);
+    if (!st) {
+      throw new Error(
+        `Демон не поднялся после restart (через ${via}). Порт занят? Проверьте: netstat -ano | findstr :47821`
+        + (process.platform === 'win32' ? ' и taskkill /F /PID <pid>' : ''),
+      );
+    }
+    ok(`Демон перезапущен (${via})`);
+    if (st.role === 'hub' && st.panelUrl) console.log(`Панель: ${st.panelUrl}`);
+    else if (st.role === 'hub') console.log('Панель ещё поднимается — через пару секунд: agent-hub url');
+    else console.log(`Режим: ${st.mode || st.role}`);
   },
 
   async status() {
@@ -497,8 +636,20 @@ async function supervise() {
   let backoff = 1000;
   for (;;) {
     const started = Date.now();
-    const child = spawn(process.execPath, [process.argv[1], 'start', '--child'], { stdio: 'ignore', windowsHide: true });
+    writeFileSync(PID_FILE, String(process.pid));
+    const child = spawn(process.execPath, [process.argv[1], 'start', '--child'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
     const code = await new Promise((r) => child.on('exit', r));
+    const lived = Date.now() - started;
+    if (lived < 5000 && code) {
+      try {
+        const { log } = await import('../src/log.js');
+        log.error(`daemon child exited after ${lived}ms with code ${code}`);
+      } catch { /* ignore */ }
+    }
     if (Date.now() - started > 60_000) backoff = 1000;
     await sleep(backoff);
     backoff = Math.min(backoff * 2, 60_000);
