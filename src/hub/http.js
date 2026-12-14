@@ -18,6 +18,17 @@ const MIME = {
 
 const MAX_BODY = 256 * 1024;
 
+/** Public without gate cookie — needed for iOS “Add to Home Screen” icon fetch (no cookies). */
+const PUBLIC_STATIC = new Set([
+  '/favicon.ico',
+  '/icon.svg',
+  '/apple-touch-icon.png',
+  '/apple-touch-icon-180.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/site.webmanifest',
+]);
+
 export function securityHeaders(req) {
   const host = req.headers.host || '';
   const wsSrc = /^[A-Za-z0-9.:-]+$/.test(host) ? ` wss://${host} ws://${host}` : '';
@@ -180,8 +191,8 @@ export function createServer({ router, authenticate, onUpgrade, gateToken = null
 
       // From the network: panel only after secret link. Real TCP loopback is open for local admin / tests
       // (do not use req.ip here — it may be cf-connecting-ip from a loopback proxy).
-      // Agents always use /node (separate crypto), never the panel routes.
-      if (gateToken && pathname !== '/node') {
+      // Agents always use /node (separate crypto). Icon/manifest stay public so iOS PWA can fetch them.
+      if (gateToken && pathname !== '/node' && !PUBLIC_STATIC.has(pathname)) {
         const ra = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
         const loop = ra === '127.0.0.1' || ra === '::1';
         const gateOk = readGateCookie(req) === gateToken;
@@ -222,7 +233,13 @@ export function createServer({ router, authenticate, onUpgrade, gateToken = null
         if (/^\/[a-z0-9/-]*$/i.test(pathname)) return send(200, readFileSync(statics.get('/index.html')), { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache' });
         return send(404, { error: 'Не найдено' });
       }
-      return send(200, readFileSync(file), { 'Content-Type': MIME[extname(file)], 'Cache-Control': 'no-cache' });
+      // Icons/manifest: drop CORP so iOS “Add to Home Screen” can fetch them; cache briefly
+      const iconish = PUBLIC_STATIC.has(pathname);
+      return send(200, readFileSync(file), {
+        'Content-Type': MIME[extname(file)],
+        'Cache-Control': iconish ? 'public, max-age=86400' : 'no-cache',
+        ...(iconish ? { 'Cross-Origin-Resource-Policy': 'cross-origin' } : {}),
+      });
     } catch (e) {
       if (e instanceof HttpError) return send(e.status, { error: e.message });
       console.error('[http]', e);

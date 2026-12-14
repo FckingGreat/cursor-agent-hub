@@ -179,11 +179,195 @@ async function fromCursorTranscriptsOnly() {
   return out;
 }
 
-/** Returns all local chats newest-first. Dedupes by agentKey (Grok meta wins). */
+function cursorAppRoots() {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const appdata = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+    return [join(appdata, 'Cursor'), join(appdata, 'Cursor Nightly')];
+  }
+  if (process.platform === 'darwin') {
+    return [
+      join(home, 'Library', 'Application Support', 'Cursor'),
+      join(home, 'Library', 'Application Support', 'Cursor Nightly'),
+    ];
+  }
+  return [join(home, '.config', 'Cursor'), join(home, '.config', 'Cursor Nightly')];
+}
+
+function kvJson(raw) {
+  if (raw == null) return null;
+  try {
+    if (typeof raw === 'string') return JSON.parse(raw);
+    if (Buffer.isBuffer(raw)) return JSON.parse(raw.toString('utf8'));
+    if (raw instanceof Uint8Array) return JSON.parse(Buffer.from(raw).toString('utf8'));
+    if (typeof raw === 'object') return raw;
+    return JSON.parse(String(raw));
+  } catch {
+    return null;
+  }
+}
+
+function fileUrlToPath(u) {
+  try {
+    const s = String(u || '');
+    if (!s.startsWith('file:')) return null;
+    const url = new URL(s);
+    let p = decodeURIComponent(url.pathname || '');
+    if (process.platform === 'win32' && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+    return p.replace(/\//g, process.platform === 'win32' ? '\\' : '/');
+  } catch {
+    return null;
+  }
+}
+
+function workspaceMapFor(cursorRoot) {
+  const map = new Map();
+  const root = join(cursorRoot, 'User', 'workspaceStorage');
+  if (!existsSync(root)) return map;
+  let dirs;
+  try {
+    dirs = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return map;
+  }
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue;
+    const meta = readJsonSafe(join(root, d.name, 'workspace.json'));
+    const folder = fileUrlToPath(meta?.folder) || fileUrlToPath(meta?.workspace);
+    if (folder) map.set(d.name, folder);
+  }
+  return map;
+}
+
+function resolveComposerWorkspace(data, header, wsMap) {
+  const id = data?.workspaceIdentifier?.id
+    || header?.workspaceIdentifier?.id
+    || header?.workspaceId
+    || '';
+  if (!id || id === 'empty-window') return '';
+  if (wsMap.has(id)) return wsMap.get(id);
+  return workspaceFromSlug(id) || '';
+}
+
+function eventsFromComposer(db, composerId, created) {
+  const events = [];
+  let ts = Number(created) || Date.now();
+  let headers = [];
+  try {
+    const row = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`composerData:${composerId}`);
+    const data = kvJson(row?.value);
+    headers = Array.isArray(data?.fullConversationHeadersOnly) ? data.fullConversationHeadersOnly : [];
+  } catch {
+    headers = [];
+  }
+  const bubbleIds = headers.map((h) => h?.bubbleId).filter(Boolean);
+  if (!bubbleIds.length) {
+    // Fallback: any bubbleId:composerId:* rows
+    try {
+      const rows = db.prepare('SELECT key FROM cursorDiskKV WHERE key LIKE ?').all(`bubbleId:${composerId}:%`);
+      for (const r of rows) {
+        const parts = String(r.key).split(':');
+        if (parts[2]) bubbleIds.push(parts[2]);
+      }
+    } catch { /* ignore */ }
+  }
+  for (const bid of bubbleIds) {
+    let bubble;
+    try {
+      const row = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`bubbleId:${composerId}:${bid}`);
+      bubble = kvJson(row?.value);
+    } catch {
+      continue;
+    }
+    if (!bubble) continue;
+    const text = stripMarkup(bubble.text || bubble.richText || '');
+    if (!text) continue;
+    const createdAt = Date.parse(bubble.createdAt) || 0;
+    if (createdAt) ts = createdAt;
+    else ts += 1;
+    if (bubble.type === 1) events.push({ ts, ev: { kind: 'user_prompt', text } });
+    else if (bubble.type === 2) events.push({ ts, ev: { kind: 'agent_response', text } });
+  }
+  return events;
+}
+
+/** Composer chats live in Cursor's state.vscdb — many never get a jsonl transcript. */
+async function fromCursorComposerDb() {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } catch (e) {
+    log.warn('chat-scan: node:sqlite unavailable', e.message);
+    return [];
+  }
+  const out = [];
+  for (const root of cursorAppRoots()) {
+    const dbPath = join(root, 'User', 'globalStorage', 'state.vscdb');
+    if (!existsSync(dbPath)) continue;
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+    } catch (e) {
+      log.warn(`chat-scan: cannot open ${dbPath}`, e.message);
+      continue;
+    }
+    const wsMap = workspaceMapFor(root);
+    let headers = [];
+    try {
+      headers = db.prepare('SELECT composerId, value FROM composerHeaders').all();
+    } catch (e) {
+      log.warn('chat-scan: composerHeaders missing', e.message);
+      try { db.close(); } catch { /* ignore */ }
+      continue;
+    }
+    for (const row of headers) {
+      const id = String(row.composerId || '').slice(0, 120);
+      if (!/^[0-9a-f-]{16,80}$/i.test(id)) continue;
+      const header = kvJson(row.value) || {};
+      let data = null;
+      try {
+        const cd = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`composerData:${id}`);
+        data = kvJson(cd?.value);
+      } catch { /* ignore */ }
+      if (data?.isDraft && !data?.fullConversationHeadersOnly?.length) continue;
+      const created = Number(data?.createdAt || header.createdAt) || Date.now();
+      const updated = Number(data?.lastUpdatedAt || header.lastUpdatedAt || created) || created;
+      const events = eventsFromComposer(db, id, created);
+      const named = String(data?.name || header.name || '').trim();
+      if (!events.length && !named) continue;
+      const title = String(
+        named || header.subtitle || data?.subtitle
+        || events.find((e) => e.ev.kind === 'user_prompt')?.ev.text
+        || 'Чат',
+      ).slice(0, 80);
+      const workspace = resolveComposerWorkspace(data, header, wsMap);
+      out.push({ agentKey: id, workspace, title, created, updated, events, source: 'composer' });
+    }
+    try { db.close(); } catch { /* ignore */ }
+  }
+  return out;
+}
+
+function preferChat(a, b) {
+  // Prefer the richer transcript; keep better title/workspace when tying.
+  if (!a) return b;
+  if (!b) return a;
+  const ae = a.events?.length || 0;
+  const be = b.events?.length || 0;
+  const base = be > ae ? { ...b } : { ...a };
+  const other = be > ae ? a : b;
+  if ((!base.title || base.title === 'Чат') && other.title) base.title = other.title;
+  if (!base.workspace && other.workspace) base.workspace = other.workspace;
+  if ((other.updated || 0) > (base.updated || 0)) base.updated = other.updated;
+  return base;
+}
+
+/** Returns all local chats newest-first. Merges transcripts, Cursor DB composers, and Grok sessions. */
 export async function scanLocalChats() {
   const map = new Map();
-  for (const chat of await fromCursorTranscriptsOnly()) map.set(chat.agentKey, chat);
-  for (const chat of await fromGrokSessions()) map.set(chat.agentKey, chat);
+  for (const chat of await fromCursorTranscriptsOnly()) map.set(chat.agentKey, preferChat(map.get(chat.agentKey), chat));
+  for (const chat of await fromCursorComposerDb()) map.set(chat.agentKey, preferChat(map.get(chat.agentKey), chat));
+  for (const chat of await fromGrokSessions()) map.set(chat.agentKey, preferChat(map.get(chat.agentKey), chat));
   const list = [...map.values()].sort((a, b) => b.updated - a.updated);
   log.info(`chat-scan: ${list.length} local chats`);
   return list;

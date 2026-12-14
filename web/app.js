@@ -1,5 +1,5 @@
 import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.mjs';
-import { api, setCsrf, setUnauthorizedHandler, connectLive } from './api.js';
+import { api, setCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive } from './api.js';
 import { renderMarkdown, codeBlockHtml, sanitizeHtml, lineDiff } from './md.js';
 import { tg } from './tg.js';
 
@@ -1826,7 +1826,11 @@ function Shell() {
         return store.set({});
       }
       return undefined;
-    }, () => location.reload());
+    }, () => {
+      // Soft logout — never location.reload() (iOS tab switch used to leave an endless boot spinner)
+      store.set({ live: false });
+      notifyUnauthorized();
+    });
     return stop;
   }, []);
 
