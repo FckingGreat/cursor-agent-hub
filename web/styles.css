@@ -12,6 +12,7 @@
   --bad: #ff3b30;
   --ease: cubic-bezier(.2, .8, .2, 1);
   --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-t: env(safe-area-inset-top, 0px);
 }
 [data-theme='dark'] {
   --bg: #0a0a0b;
@@ -640,15 +641,17 @@ select.inline { width: auto; max-width: 100%; padding: 2px 26px 2px 8px; border-
   .layout, .layout.with-list, .content, .layout.with-list .body, .body { display: block; padding: 0; height: auto; min-height: 100dvh; }
   .sidebar, .topbar, .desktop-only { display: none !important; }
   .mobile-only { display: inline-grid; }
-  .m-top { display: flex; align-items: center; gap: 10px; padding: calc(12px + env(safe-area-inset-top, 0px)) 4px 10px; }
+  .m-top { display: flex; align-items: center; gap: 10px; padding: calc(12px + var(--safe-t)) 4px 10px; }
   .m-top b { font-size: 1.1em; letter-spacing: -.02em; }
   .hide-sm { display: none; }
   .list-col { border-radius: 0; border: 0; background: transparent; box-shadow: none; min-height: 100dvh; padding-bottom: 90px; }
+  /* Folder/chats list header sits under Dynamic Island without this */
+  .list-col > .list-head { padding-top: calc(14px + var(--safe-t)); }
   .layout.with-chat .list-col { display: none; }
   .main { overflow: visible; }
-  .page { padding: calc(14px + env(safe-area-inset-top, 0px)) 12px 110px; height: auto; overflow: visible; }
+  .page { padding: calc(14px + var(--safe-t)) 12px 110px; height: auto; overflow: visible; }
   .chat { position: fixed; inset: 0; border-radius: 0; border: 0; z-index: 10; height: 100dvh; }
-  .chat-head { padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
+  .chat-head { padding-top: calc(10px + var(--safe-t)); }
   .bottom-nav { display: flex; position: fixed; left: 10px; right: 10px; bottom: calc(10px + var(--safe-b)); border-radius: 22px; padding: 6px; z-index: 20; box-shadow: var(--shadow); justify-content: space-around; background: color-mix(in srgb, var(--panel-solid) 88%, transparent); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
   .tab { display: grid; justify-items: center; gap: 1px; font-size: .68em; color: var(--muted); padding: 5px 8px; border-radius: 14px; flex: 1; }
   .tab.active { color: var(--text); background: var(--elev-2); }

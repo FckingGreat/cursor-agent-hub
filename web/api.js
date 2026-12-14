@@ -1,8 +1,14 @@
 let csrf = '';
 let onUnauthorized = () => {};
+/** After becoming visible again, ignore transient 401s briefly (iOS tab/PWA resume). */
+let resumeGraceUntil = 0;
 
 export function setCsrf(v) {
   csrf = v || '';
+}
+
+export function getCsrf() {
+  return csrf;
 }
 
 export function setUnauthorizedHandler(fn) {
@@ -12,6 +18,10 @@ export function setUnauthorizedHandler(fn) {
 /** Soft logout without location.reload() — avoids endless boot spinner on mobile tab switches. */
 export function notifyUnauthorized() {
   onUnauthorized();
+}
+
+export function markResumeGrace(ms = 4000) {
+  resumeGraceUntil = Date.now() + ms;
 }
 
 export class ApiError extends Error {
@@ -37,7 +47,10 @@ export async function api(path, body, { method } = {}) {
   } catch {
     data = {};
   }
-  if (res.status === 401 && !path.startsWith('/api/auth/')) onUnauthorized();
+  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    // Don't kick to login on the first 401s while iOS is waking the WebView
+    if (Date.now() >= resumeGraceUntil) onUnauthorized();
+  }
   if (!res.ok) throw new ApiError(res.status, data.error || `Ошибка ${res.status}`, data);
   return data;
 }
@@ -49,13 +62,15 @@ export function connectLive(onMessage, onAuthLost) {
   let delay = 1000;
   let timer = null;
   let authFails = 0;
+  let intentionalClose = false;
+
   const open = () => {
     if (closed) return;
-    // iOS/Safari freeze WS when backgrounded; wait until visible again
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      timer = setTimeout(open, 1500);
+      timer = setTimeout(open, 2000);
       return;
     }
+    intentionalClose = false;
     try {
       ws?.close();
     } catch { /* ignore */ }
@@ -76,41 +91,60 @@ export function connectLive(onMessage, onAuthLost) {
     ws.onclose = (e) => {
       onMessage({ type: 'live', online: false });
       if (closed) return;
-      if (e.code === 4001) {
-        onAuthLost();
-        return;
-      }
-      // While backgrounded (iOS/Safari), WS dies often — just reconnect, never soft-logout from a blip
+      // Our own hide/close — just wait for visibilitychange to reopen
+      if (intentionalClose) return;
       const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      if (!hidden) {
+      if (hidden) return;
+
+      // 4001 = server ended session — still verify; iOS sometimes surfaces weird codes after freeze
+      const checkAuth = e.code === 4001 || e.code === 1008;
+      if (checkAuth || authFails > 0) {
         fetch('/api/auth/state', { credentials: 'same-origin', cache: 'no-store' })
           .then((r) => r.json())
           .then((s) => {
             if (s.stage === 'ok') {
               authFails = 0;
+              if (s.csrf) setCsrf(s.csrf);
               return;
             }
             if (s.stage === 'key' || s.stage === 'locked' || s.stage === 'approve') {
               authFails += 1;
-              if (authFails >= 3) {
+              // Need repeated confirmation while visible — never logout on a single blip
+              if (authFails >= 5 && Date.now() >= resumeGraceUntil) {
                 closed = true;
                 onAuthLost();
               }
             }
           })
-          .catch(() => { /* network blip — keep UI, reconnect */ });
+          .catch(() => { /* network blip */ });
       }
       timer = setTimeout(() => !closed && open(), delay);
       delay = Math.min(delay * 2, 15000);
     };
   };
+
   const onVis = () => {
-    if (document.visibilityState === 'visible' && !closed && (!ws || ws.readyState > 1)) {
-      delay = 1000;
-      open();
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      intentionalClose = true;
+      clearTimeout(timer);
+      try { ws?.close(1000, 'hidden'); } catch { /* ignore */ }
+      return;
     }
+    // Back to foreground: grace period + immediate reconnect, keep UI mounted
+    markResumeGrace(5000);
+    authFails = 0;
+    delay = 1000;
+    intentionalClose = false;
+    if (!closed && (!ws || ws.readyState > 1)) open();
   };
+
   document.addEventListener('visibilitychange', onVis);
+  // iOS pageshow after bfcache / PWA resume
+  window.addEventListener('pageshow', (ev) => {
+    markResumeGrace(5000);
+    if (ev.persisted) onVis();
+  });
   open();
   return () => {
     closed = true;

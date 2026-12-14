@@ -1,7 +1,25 @@
 import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.mjs';
-import { api, setCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive } from './api.js';
+import { api, setCsrf, getCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive, markResumeGrace } from './api.js';
 import { renderMarkdown, codeBlockHtml, sanitizeHtml, lineDiff } from './md.js';
 import { tg } from './tg.js';
+
+const STATE_CACHE_KEY = 'ah_state_v1';
+function readStateCache() {
+  try {
+    const j = JSON.parse(sessionStorage.getItem(STATE_CACHE_KEY) || 'null');
+    return j?.data ? j : null;
+  } catch {
+    return null;
+  }
+}
+function writeStateCache(data) {
+  try {
+    if (data) sessionStorage.setItem(STATE_CACHE_KEY, JSON.stringify({ data, csrf: getCsrf(), ts: Date.now() }));
+  } catch { /* quota / private mode */ }
+}
+function clearStateCache() {
+  try { sessionStorage.removeItem(STATE_CACHE_KEY); } catch { /* ignore */ }
+}
 
 // ============ prefs & theme ============
 const prefs = {
@@ -43,6 +61,16 @@ const store = {
     else this.data.agents.push(a);
   },
 };
+
+// Hydrate before first paint so Safari/PWA tab resume never flashes the boot spinner
+(() => {
+  const cached = readStateCache();
+  if (cached?.data) {
+    store.data = cached.data;
+    if (cached.csrf) setCsrf(cached.csrf);
+  }
+})();
+
 function useStore() {
   const [, force] = useState(0);
   useEffect(() => {
@@ -54,9 +82,11 @@ function useStore() {
 }
 async function refreshState() {
   try {
-    store.set({ data: await api('/api/state') });
+    const data = await api('/api/state');
+    store.set({ data });
+    writeStateCache(data);
   } catch {
-    /* handled by 401 hook */
+    /* handled by 401 hook — keep previous data so Shell never flashes the boot spinner */
   }
 }
 
@@ -1834,7 +1864,8 @@ function Shell() {
     return stop;
   }, []);
 
-  if (!data) return html`<div class="boot"><${Logo} s=${40} cls="spin" /></div>`;
+  // Keep last-known UI while state revalidates — never flash a spinner on iOS tab resume
+  if (!data) return html`<div class="boot"><${Logo} s=${40} /></div>`;
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
@@ -1862,19 +1893,32 @@ function Shell() {
 }
 
 function App() {
-  const [auth, setAuth] = useState(null);
+  // Resume from session cache immediately (no boot spinner after iOS tab/PWA switch)
+  const [auth, setAuth] = useState(() => (store.data ? { stage: 'ok' } : null));
   useEffect(() => {
     tg.ready();
-    setUnauthorizedHandler(() => setAuth({ stage: 'key' }));
+    markResumeGrace(5000);
+    setUnauthorizedHandler(() => {
+      clearStateCache();
+      store.set({ data: null });
+      setAuth({ stage: 'key' });
+    });
     api('/api/auth/state').then((s) => {
       if (s.stage === 'ok') {
         setCsrf(s.csrf);
         refreshState();
+        setAuth(s);
+        return;
       }
+      clearStateCache();
+      store.set({ data: null });
       setAuth(s);
-    }).catch(() => setAuth({ stage: 'key' }));
+    }).catch(() => {
+      // Network blip on resume: keep cached session UI if we have it
+      if (!store.data) setAuth({ stage: 'key' });
+    });
   }, []);
-  if (!auth) return html`<div class="boot"><${Logo} s=${40} cls="spin" /></div>`;
+  if (!auth) return html`<div class="boot"><${Logo} s=${40} /></div>`;
   return html`
     ${auth.stage === 'ok' ? html`<${Shell} />` : html`<${Login} initial=${auth} onDone=${(csrf) => { setCsrf(csrf); refreshState(); setAuth({ stage: 'ok' }); }} />`}
     <${ModalHost} /><${Toasts} />`;

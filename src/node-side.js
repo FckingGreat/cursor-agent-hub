@@ -48,7 +48,9 @@ export class NodeSide {
     link.send({ t: 'info', paused: this.cfg.paused, readOnly: this.cfg.readOnly });
     const pending = this.outbox.splice(0);
     for (const m of pending) link.send(m);
-    this.syncChats().catch((e) => log.warn('chat sync failed', e.message));
+    // Always re-scan on reconnect — hub dedupes imported events; previously a failed first sync stuck forever
+    this.synced = false;
+    this.syncChats({ force: true }).catch((e) => log.warn('chat sync failed', e.message));
   }
 
   /** Pull existing Cursor / Grok Build chats into the hub (full history). */
@@ -61,6 +63,7 @@ export class NodeSide {
     this.syncing = true;
     try {
       const chats = await scanLocalChats();
+      let i = 0;
       for (const chat of chats) {
         this.meta.set(chat.agentKey, { workspace: chat.workspace });
         if (chat.workspace) this.lastByWorkspace.set(chat.workspace, chat.agentKey);
@@ -78,6 +81,8 @@ export class NodeSide {
           t: 'event', agentKey: chat.agentKey, workspace: chat.workspace, title: chat.title,
           ts: chat.updated, imported: true, ev: { kind: 'session_end', reason: 'imported' },
         });
+        // Yield so local/hub WS can flush during large imports
+        if (++i % 5 === 0) await new Promise((r) => setImmediate(r));
       }
       this.send({ t: 'sync_done', count: chats.length });
       this.synced = true;

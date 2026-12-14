@@ -269,10 +269,24 @@ export class Hub {
       }
       const origin = req.headers.origin;
       const sess = this.auth.getSession(req);
-      if (!sess || !origin || new URL(origin).host !== req.headers.host) {
+      // iOS Safari/PWA often omits Origin on WS reconnect after backgrounding — session cookie is enough
+      if (!sess) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
+      }
+      if (origin) {
+        try {
+          if (new URL(origin).host !== req.headers.host) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        } catch {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
       this.wssLive.handleUpgrade(req, socket, head, (ws) => {
         ws.sessionHash = sess.hash;
@@ -497,7 +511,9 @@ export class Hub {
           pinned: false, unread: 0, model: null, lastText: '', holdUntil: null,
         };
       }
-      if (title && !agent.title) agent.title = String(title).replace(/\s+/g, ' ').slice(0, 80);
+      if (title && (!agent.title || agent.title === 'Чат')) {
+        agent.title = String(title).replace(/\s+/g, ' ').slice(0, 80);
+      }
       agent.lastActivity = Math.max(agent.lastActivity || 0, e.ts);
       if (model) agent.model = String(model).slice(0, 60);
       switch (e.kind) {

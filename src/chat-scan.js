@@ -1,7 +1,9 @@
 // Discovers existing Cursor / Grok Build chats on this machine and turns them into hub events.
-import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import {
+  copyFileSync, createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync,
+} from 'node:fs';
 import { createInterface } from 'node:readline';
-import os from 'node:os';
+import os, { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { log } from './log.js';
 
@@ -249,6 +251,31 @@ function resolveComposerWorkspace(data, header, wsMap) {
   return workspaceFromSlug(id) || '';
 }
 
+function pmText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (typeof node.text === 'string') return node.text;
+  if (Array.isArray(node.content)) return node.content.map(pmText).join('');
+  if (node.root) return pmText(node.root);
+  return '';
+}
+
+function bubbleText(bubble) {
+  let t = bubble?.text || '';
+  if (!t && bubble?.richText) {
+    if (typeof bubble.richText === 'string') {
+      try {
+        t = pmText(JSON.parse(bubble.richText)) || bubble.richText;
+      } catch {
+        t = bubble.richText;
+      }
+    } else {
+      t = pmText(bubble.richText);
+    }
+  }
+  return stripMarkup(t);
+}
+
 function eventsFromComposer(db, composerId, created) {
   const events = [];
   let ts = Number(created) || Date.now();
@@ -262,7 +289,6 @@ function eventsFromComposer(db, composerId, created) {
   }
   const bubbleIds = headers.map((h) => h?.bubbleId).filter(Boolean);
   if (!bubbleIds.length) {
-    // Fallback: any bubbleId:composerId:* rows
     try {
       const rows = db.prepare('SELECT key FROM cursorDiskKV WHERE key LIKE ?').all(`bubbleId:${composerId}:%`);
       for (const r of rows) {
@@ -280,15 +306,33 @@ function eventsFromComposer(db, composerId, created) {
       continue;
     }
     if (!bubble) continue;
-    const text = stripMarkup(bubble.text || bubble.richText || '');
+    const text = bubbleText(bubble);
     if (!text) continue;
-    const createdAt = Date.parse(bubble.createdAt) || 0;
+    const createdAt = Date.parse(bubble.createdAt) || Number(bubble.createdAt) || 0;
     if (createdAt) ts = createdAt;
     else ts += 1;
     if (bubble.type === 1) events.push({ ts, ev: { kind: 'user_prompt', text } });
     else if (bubble.type === 2) events.push({ ts, ev: { kind: 'agent_response', text } });
   }
   return events;
+}
+
+/** Copy DB (+ WAL) so we can read while Cursor has the original open. */
+function openCursorDbCopy(DatabaseSync, dbPath) {
+  const dir = mkdtempSync(join(tmpdir(), 'ah-cdb-'));
+  const dst = join(dir, 'state.vscdb');
+  copyFileSync(dbPath, dst);
+  for (const suf of ['-wal', '-shm']) {
+    try { if (existsSync(dbPath + suf)) copyFileSync(dbPath + suf, dst + suf); } catch { /* ignore */ }
+  }
+  const db = new DatabaseSync(dst, { readOnly: true });
+  return {
+    db,
+    close() {
+      try { db.close(); } catch { /* ignore */ }
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    },
+  };
 }
 
 /** Composer chats live in Cursor's state.vscdb — many never get a jsonl transcript. */
@@ -301,35 +345,41 @@ async function fromCursorComposerDb() {
     return [];
   }
   const out = [];
+  const seen = new Set();
   for (const root of cursorAppRoots()) {
     const dbPath = join(root, 'User', 'globalStorage', 'state.vscdb');
     if (!existsSync(dbPath)) continue;
-    let db;
+    let handle;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      handle = openCursorDbCopy(DatabaseSync, dbPath);
     } catch (e) {
       log.warn(`chat-scan: cannot open ${dbPath}`, e.message);
       continue;
     }
+    const { db } = handle;
     const wsMap = workspaceMapFor(root);
-    let headers = [];
+    const byId = new Map();
     try {
-      headers = db.prepare('SELECT composerId, value FROM composerHeaders').all();
+      for (const row of db.prepare('SELECT composerId, value FROM composerHeaders').all()) {
+        byId.set(String(row.composerId), { header: kvJson(row.value) || {}, data: null });
+      }
     } catch (e) {
       log.warn('chat-scan: composerHeaders missing', e.message);
-      try { db.close(); } catch { /* ignore */ }
-      continue;
     }
-    for (const row of headers) {
-      const id = String(row.composerId || '').slice(0, 120);
-      if (!/^[0-9a-f-]{16,80}$/i.test(id)) continue;
-      const header = kvJson(row.value) || {};
-      let data = null;
-      try {
-        const cd = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`composerData:${id}`);
-        data = kvJson(cd?.value);
-      } catch { /* ignore */ }
-      if (data?.isDraft && !data?.fullConversationHeadersOnly?.length) continue;
+    try {
+      for (const row of db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'").all()) {
+        const id = String(row.key).slice('composerData:'.length);
+        const data = kvJson(row.value);
+        const cur = byId.get(id) || { header: {}, data: null };
+        cur.data = data;
+        byId.set(id, cur);
+      }
+    } catch { /* ignore */ }
+
+    for (const [rawId, { header, data }] of byId) {
+      const id = String(rawId || '').slice(0, 120);
+      if (!/^[0-9a-f-]{16,80}$/i.test(id) || seen.has(id)) continue;
+      if (data?.isDraft && !(data?.fullConversationHeadersOnly?.length) && !(data?.name || header.name)) continue;
       const created = Number(data?.createdAt || header.createdAt) || Date.now();
       const updated = Number(data?.lastUpdatedAt || header.lastUpdatedAt || created) || created;
       const events = eventsFromComposer(db, id, created);
@@ -341,9 +391,10 @@ async function fromCursorComposerDb() {
         || 'Чат',
       ).slice(0, 80);
       const workspace = resolveComposerWorkspace(data, header, wsMap);
+      seen.add(id);
       out.push({ agentKey: id, workspace, title, created, updated, events, source: 'composer' });
     }
-    try { db.close(); } catch { /* ignore */ }
+    handle.close();
   }
   return out;
 }
