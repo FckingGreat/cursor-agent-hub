@@ -284,44 +284,66 @@ function bubbleText(bubble) {
   return stripMarkup(t);
 }
 
-function eventsFromComposer(db, composerId, created) {
-  const events = [];
-  let ts = Number(created) || Date.now();
-  let headers = [];
+/** Long/old chats paginate history into composerConvHeaders:id:NNNNNN chunks (256 each). */
+function loadComposerHeaders(db, composerId) {
+  const chunks = [];
+  try {
+    const rows = db.prepare('SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ORDER BY key')
+      .all(`composerConvHeaders:${composerId}:%`);
+    for (const r of rows) {
+      const arr = kvJson(r.value);
+      if (Array.isArray(arr)) chunks.push(...arr);
+    }
+  } catch { /* ignore */ }
+  if (chunks.length) return chunks;
   try {
     const row = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`composerData:${composerId}`);
     const data = kvJson(row?.value);
-    headers = Array.isArray(data?.fullConversationHeadersOnly) ? data.fullConversationHeadersOnly : [];
-  } catch {
-    headers = [];
-  }
-  const bubbleIds = headers.map((h) => h?.bubbleId).filter(Boolean);
-  if (!bubbleIds.length) {
-    try {
-      const rows = db.prepare('SELECT key FROM cursorDiskKV WHERE key LIKE ?').all(`bubbleId:${composerId}:%`);
-      for (const r of rows) {
-        const parts = String(r.key).split(':');
-        if (parts[2]) bubbleIds.push(parts[2]);
-      }
-    } catch { /* ignore */ }
-  }
-  for (const bid of bubbleIds) {
-    let bubble;
+    if (Array.isArray(data?.fullConversationHeadersOnly)) return data.fullConversationHeadersOnly;
+  } catch { /* ignore */ }
+  return [];
+}
+
+function eventsFromComposer(db, composerId, created) {
+  const events = [];
+  let ts = Number(created) || Date.now();
+  const headers = loadComposerHeaders(db, composerId);
+  const seen = new Set();
+  const pushBubble = (bid, typeHint, preview, createdHint) => {
+    if (!bid || seen.has(bid)) return;
+    seen.add(bid);
+    let bubble = null;
     try {
       const row = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?').get(`bubbleId:${composerId}:${bid}`);
       bubble = kvJson(row?.value);
-    } catch {
-      continue;
-    }
-    if (!bubble) continue;
-    const text = bubbleText(bubble);
-    if (!text) continue;
-    const createdAt = Date.parse(bubble.createdAt) || Number(bubble.createdAt) || 0;
+    } catch { /* ignore */ }
+    let text = bubble ? bubbleText(bubble) : '';
+    // Bubbles for old chats are often GC'd — fall back to header textPreview
+    if (!text && preview) text = stripMarkup(preview);
+    if (!text) return;
+    const createdAt = Date.parse(bubble?.createdAt || createdHint || '') || Number(bubble?.createdAt) || 0;
     if (createdAt) ts = createdAt;
     else ts += 1;
-    if (bubble.type === 1) events.push({ ts, ev: { kind: 'user_prompt', text } });
-    else if (bubble.type === 2) events.push({ ts, ev: { kind: 'agent_response', text } });
+    const type = bubble?.type ?? typeHint;
+    if (type === 1) events.push({ ts, ev: { kind: 'user_prompt', text } });
+    else if (type === 2) events.push({ ts, ev: { kind: 'agent_response', text } });
+  };
+
+  if (headers.length) {
+    for (const h of headers) {
+      pushBubble(h?.bubbleId, h?.type, h?.grouping?.textPreview || h?.textPreview, h?.createdAt);
+    }
+    return events;
   }
+
+  // Last resort: any leftover bubble rows without headers
+  try {
+    const rows = db.prepare('SELECT key FROM cursorDiskKV WHERE key LIKE ?').all(`bubbleId:${composerId}:%`);
+    for (const r of rows) {
+      const parts = String(r.key).split(':');
+      if (parts[2]) pushBubble(parts[2], null, null, null);
+    }
+  } catch { /* ignore */ }
   return events;
 }
 
