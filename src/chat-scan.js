@@ -18,11 +18,17 @@ function workspaceFromSlug(slug) {
   const raw = String(slug || '');
   if (!raw || raw.startsWith('.') || raw === 'empty-window') return null;
   const parts = raw.split('-');
-  if (parts.length >= 2 && parts[0].length === 1) {
+  if (parts.length >= 2 && /^[A-Za-z]$/.test(parts[0])) {
     return `${parts[0].toUpperCase()}:\\${parts.slice(1).join('\\')}`;
   }
   if (parts[0] === 'Users' || parts[0] === 'home') return `/${parts.join('/')}`;
   return null;
+}
+
+function normWorkspace(p) {
+  const s = String(p || '').trim();
+  if (!s) return '';
+  return s.replace(/\//g, '\\').replace(/\\+$/, '');
 }
 
 function readJsonSafe(p) {
@@ -119,9 +125,11 @@ async function fromGrokSessions() {
     if (!meta?.sessionId) continue;
     const id = String(meta.sessionId).slice(0, 120);
     const tr = findTranscript(id);
-    const workspace = (Array.isArray(meta.workspacePaths) && meta.workspacePaths[0])
+    const workspace = normWorkspace(
+      (Array.isArray(meta.workspacePaths) && meta.workspacePaths[0])
       || (tr ? workspaceFromSlug(tr.projectSlug) : null)
-      || '';
+      || '',
+    );
     const created = Number(meta.createdAtMs) || Date.now();
     const updated = Number(meta.updatedAtMs) || (tr && existsSync(tr.file) ? statSync(tr.file).mtimeMs : created);
     const events = tr ? await parseTranscript(tr.file, { created }) : [];
@@ -152,7 +160,7 @@ async function fromCursorTranscriptsOnly() {
     } catch {
       continue;
     }
-    const workspace = workspaceFromSlug(d.name) || d.name;
+    const workspace = normWorkspace(workspaceFromSlug(d.name) || '') || d.name;
     for (const c of chats) {
       let file = null;
       let id = null;
@@ -390,7 +398,11 @@ async function fromCursorComposerDb() {
         || events.find((e) => e.ev.kind === 'user_prompt')?.ev.text
         || 'Чат',
       ).slice(0, 80);
-      const workspace = resolveComposerWorkspace(data, header, wsMap);
+      let workspace = normWorkspace(resolveComposerWorkspace(data, header, wsMap));
+      if (!workspace) {
+        const tr = findTranscript(id);
+        if (tr) workspace = normWorkspace(workspaceFromSlug(tr.projectSlug) || '');
+      }
       seen.add(id);
       out.push({ agentKey: id, workspace, title, created, updated, events, source: 'composer' });
     }
@@ -408,7 +420,7 @@ function preferChat(a, b) {
   const base = be > ae ? { ...b } : { ...a };
   const other = be > ae ? a : b;
   if ((!base.title || base.title === 'Чат') && other.title) base.title = other.title;
-  if (!base.workspace && other.workspace) base.workspace = other.workspace;
+  base.workspace = normWorkspace(base.workspace) || normWorkspace(other.workspace);
   if ((other.updated || 0) > (base.updated || 0)) base.updated = other.updated;
   return base;
 }

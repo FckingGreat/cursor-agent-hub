@@ -497,11 +497,22 @@ export class Hub {
     let agent;
     let skipBroadcast = false;
     this.store.mutate((s) => {
-      const ws = String(workspace || '').slice(0, 500) || '(без проекта)';
-      const projectId = sha256(`${nodeId}|${ws}`).slice(0, 16);
+      const wsRaw = String(workspace || '').slice(0, 500) || '(без проекта)';
+      // Normalize so C:\Foo and c:/foo map to the same project (old imports used to split)
+      const wsKey = wsRaw === '(без проекта)'
+        ? wsRaw
+        : wsRaw.replace(/\//g, '\\').replace(/\\+$/, '');
+      const projectId = sha256(`${nodeId}|${wsKey.toLowerCase()}`).slice(0, 16);
       if (!s.projects[projectId]) {
         const fid = s.nodes[nodeId]?.folderId;
-        s.projects[projectId] = { id: projectId, nodeId, path: ws, name: basename(ws.replace(/[\\/]+$/, '')) || ws, folderId: fid && s.folders[fid] ? fid : null, created: when };
+        s.projects[projectId] = {
+          id: projectId, nodeId, path: wsKey, name: basename(wsKey.replace(/[\\/]+$/, '')) || wsKey,
+          folderId: fid && s.folders[fid] ? fid : null, created: when,
+        };
+      } else if (wsKey !== '(без проекта)' && s.projects[projectId].path !== wsKey) {
+        // Prefer a nicer-cased path if we already had a lowercase key match
+        s.projects[projectId].path = wsKey;
+        s.projects[projectId].name = basename(wsKey.replace(/[\\/]+$/, '')) || wsKey;
       }
       agent = s.agents[agentId];
       if (!agent) {

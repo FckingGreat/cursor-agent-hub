@@ -223,13 +223,14 @@ span.st-waiting { color: var(--warn); }
 nav { display: grid; gap: 2px; }
 .nav-item { display: flex; align-items: center; gap: 11px; padding: 9px 12px; border-radius: 11px; color: var(--muted); transition: background .15s, color .15s; font-size: .92em; border: 1px solid transparent; }
 .nav-item:hover { background: var(--elev); color: var(--text); }
-.nav-item.active { background: var(--panel); border-color: var(--border); box-shadow: var(--hi), 0 6px 18px rgba(0, 0, 0, .25); color: var(--text); font-weight: 600; }
+.nav-item.active { background: var(--elev-2); color: var(--text); font-weight: 600; }
 .nav-item.drop { background: color-mix(in srgb, var(--accent) 22%, transparent); outline: 2px dashed var(--accent); outline-offset: -2px; }
 .nav-item .count { margin-left: auto; }
-.folders { overflow-y: auto; flex: 1; display: grid; align-content: start; gap: 1px; min-height: 60px; }
+.folders { overflow-y: auto; flex: 1; min-height: 0; display: grid; align-content: start; gap: 1px; }
 .f-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .f-dot.muted { background: var(--muted); }
-.hub-card { margin-top: 10px; padding: 12px; border-radius: 16px; display: flex; align-items: center; gap: 10px; font-size: .84em; }
+.side-foot { margin-top: auto; flex-shrink: 0; padding-top: 4px; background: var(--side); }
+.hub-card { margin-top: 8px; padding: 12px; border-radius: 16px; display: flex; align-items: center; gap: 10px; font-size: .84em; }
 .hub-card .hub-ico { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); flex: none; }
 .hub-card small { display: block; color: var(--muted); font-size: .9em; }
 
@@ -527,6 +528,14 @@ nav { display: grid; gap: 2px; }
 
 /* ============ folder tree ============ */
 .nav-item.folder { gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+.nav-item.folder.active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  box-shadow: inset 3px 0 0 var(--accent);
+  border-radius: 10px;
+  border-color: transparent;
+  font-weight: 600;
+}
 .nav-item .chev { display: grid; place-items: center; width: 20px; height: 20px; border: 0; padding: 0; border-radius: 6px; background: transparent; color: var(--faint); flex: none; }
 .nav-item .chev:hover:not(:disabled) { background: var(--elev-2); color: var(--text); }
 .nav-item .chev:disabled { opacity: 0; cursor: default; }

@@ -566,15 +566,17 @@ function Sidebar({ route }) {
           ${looseOpen ? loose.map((p) => html`<${ProjectNav} p=${p} route=${route} depth=${0} key=${p.id} />`) : null}</div>` : null}
         ${!folders.length && !loose.length ? html`<p class="side-empty">Папки появятся, когда вы подключите агентов.</p>` : null}
       </div>
-      <div class="side-sec">Система</div>
-      <nav>
-        ${item('security', '#/security', 'shield', 'Безопасность')}
-        ${item('settings', '#/settings', 'gear', 'Настройки')}
-      </nav>
-      <div class="hub-card card">
-        <span class="hub-ico"><${Icon} n="zap" s=${17} /></span>
-        <span class="grow min0"><b class="ellipsis" title=${data.hub.url}>Хаб: ${data.hub.name}</b><small>${live ? 'онлайн' : 'переподключение'} · v${data.hub.version}</small></span>
-        <button class="icon-btn sm" title="Выйти" onClick=${logout}><${Icon} n="logout" s=${15} /></button>
+      <div class="side-foot">
+        <div class="side-sec">Система</div>
+        <nav>
+          ${item('security', '#/security', 'shield', 'Безопасность')}
+          ${item('settings', '#/settings', 'gear', 'Настройки')}
+        </nav>
+        <div class="hub-card card">
+          <span class="hub-ico"><${Icon} n="zap" s=${17} /></span>
+          <span class="grow min0"><b class="ellipsis" title=${data.hub.url}>Хаб: ${data.hub.name}</b><small>${live ? 'онлайн' : 'офлайн'} · v${data.hub.version}</small></span>
+          <button class="icon-btn sm" title="Выйти" onClick=${logout}><${Icon} n="logout" s=${15} /></button>
+        </div>
       </div>
     </aside>`;
 }
