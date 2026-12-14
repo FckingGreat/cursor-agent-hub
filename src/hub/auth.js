@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import { b64u, hmac, rand, randomId, safeEqual, sha256 } from '../crypto.js';
 
-export const COOKIE = { session: '__Host-ahs', pending: '__Host-ahp', device: '__Host-ahd' };
+/** HTTPS (tunnel / publicUrl): __Host- + Secure. LAN HTTP: plain names, no Secure. */
+export const COOKIE_HTTPS = { session: '__Host-ahs', pending: '__Host-ahp', device: '__Host-ahd', gate: '__Host-ahg' };
+export const COOKIE_HTTP = { session: 'ahs', pending: 'ahp', device: 'ahd', gate: 'ahg' };
+export const COOKIE = COOKIE_HTTPS; // default names for docs / e2e expectations on Secure path
 const IDLE_MS = 30 * 60_000;
 const ABSOLUTE_MS = 12 * 3600_000;
 const PENDING_MS = 10 * 60_000;
 const DEVICE_MS = 180 * 24 * 3600_000;
+const GATE_MS = 180 * 24 * 3600_000;
 const LOCK_AFTER = 10;
 const INITDATA_MAX_AGE_S = 300;
 const KEY_RE = /^ahk_[A-Za-z0-9_-]{43}$/;
@@ -25,8 +29,36 @@ export function parseCookies(header) {
   return out;
 }
 
-export function cookie(name, value, maxAgeS) {
-  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeS}`;
+export function requestSecure(req) {
+  if (req?.socket?.encrypted) return true;
+  const xf = String(req?.headers?.['x-forwarded-proto'] || '');
+  if (xf.split(',')[0].trim() === 'https') return true;
+  if (/https/i.test(String(req?.headers?.['cf-visitor'] || ''))) return true;
+  // Loopback keeps Secure/__Host- cookies (tests + prior behavior). LAN HTTP cannot use Secure.
+  const ra = req?.socket?.remoteAddress || '';
+  if (ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1') return true;
+  return false;
+}
+
+export function cookieNames(req) {
+  return requestSecure(req) ? COOKIE_HTTPS : COOKIE_HTTP;
+}
+
+export function cookie(name, value, maxAgeS, { secure = true } = {}) {
+  if (secure) {
+    return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeS}`;
+  }
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeS}`;
+}
+
+export function gateCookie(req, token) {
+  const names = cookieNames(req);
+  return cookie(names.gate, token, GATE_MS / 1000, { secure: requestSecure(req) });
+}
+
+export function readGateCookie(req) {
+  const c = parseCookies(req.headers.cookie);
+  return c[COOKIE_HTTPS.gate] || c[COOKIE_HTTP.gate] || null;
 }
 
 export function uaSummary(ua = '') {
@@ -144,7 +176,9 @@ export class Auth {
 
   // ---------- sessions ----------
   getSession(req) {
-    const id = parseCookies(req.headers.cookie)[COOKIE.session];
+    const names = cookieNames(req);
+    const c = parseCookies(req.headers.cookie);
+    const id = c[names.session] || c[COOKIE_HTTPS.session] || c[COOKIE_HTTP.session];
     if (!id) return null;
     const h = sha256(id);
     const sess = this.s.sessions[h];
@@ -163,13 +197,15 @@ export class Auth {
     const id = randomId(32);
     const h = sha256(id);
     const csrf = randomId(24);
+    const names = cookieNames(req);
+    const secure = requestSecure(req);
     this.store.mutate((s) => {
       s.sessions[h] = { created: Date.now(), lastSeen: Date.now(), ip: req.ip, ua: uaSummary(req.headers['user-agent']), csrf, via, device: deviceHash };
       s.failStreak = 0;
     });
     this.ipFails.delete(req.ip);
-    res.cookies.push(cookie(COOKIE.session, id, ABSOLUTE_MS / 1000));
-    res.cookies.push(cookie(COOKIE.pending, '', 0));
+    res.cookies.push(cookie(names.session, id, ABSOLUTE_MS / 1000, { secure }));
+    res.cookies.push(cookie(names.pending, '', 0, { secure }));
     this.store.audit('login_success', req.ip, { ua: uaSummary(req.headers['user-agent']), via });
     return csrf;
   }
@@ -177,15 +213,18 @@ export class Auth {
   issueDevice(req, res) {
     const token = randomId(32);
     const h = sha256(token);
+    const names = cookieNames(req);
     this.store.mutate((s) => {
       s.devices[h] = { created: Date.now(), lastUsed: Date.now(), ip: req.ip, name: uaSummary(req.headers['user-agent']) };
     });
-    res.cookies.push(cookie(COOKIE.device, token, DEVICE_MS / 1000));
+    res.cookies.push(cookie(names.device, token, DEVICE_MS / 1000, { secure: requestSecure(req) }));
     return h;
   }
 
   knownDevice(req) {
-    const t = parseCookies(req.headers.cookie)[COOKIE.device];
+    const names = cookieNames(req);
+    const c = parseCookies(req.headers.cookie);
+    const t = c[names.device] || c[COOKIE_HTTPS.device] || c[COOKIE_HTTP.device];
     if (!t) return null;
     const h = sha256(t);
     const d = this.s.devices[h];
@@ -195,7 +234,9 @@ export class Auth {
   }
 
   getPending(req) {
-    const t = parseCookies(req.headers.cookie)[COOKIE.pending];
+    const names = cookieNames(req);
+    const c = parseCookies(req.headers.cookie);
+    const t = c[names.pending] || c[COOKIE_HTTPS.pending] || c[COOKIE_HTTP.pending];
     const p = t && this.pending.get(t);
     if (!p || Date.now() - p.created > PENDING_MS || p.ip !== req.ip) return null;
     return p;
@@ -225,7 +266,7 @@ export class Auth {
     const token = randomId(32);
     const p = { token, ip: req.ip, ua: req.headers['user-agent'] || '', created: Date.now(), approvalId: randomId(9), approved: false };
     this.pending.set(token, p);
-    res.cookies.push(cookie(COOKIE.pending, token, PENDING_MS / 1000));
+    res.cookies.push(cookie(cookieNames(req).pending, token, PENDING_MS / 1000, { secure: requestSecure(req) }));
     const sent = await this.hub.bot.requestLoginApproval(p);
     if (!sent) {
       this.pending.delete(token);
@@ -281,7 +322,11 @@ export class Auth {
   logout(req, res) {
     const sess = this.getSession(req);
     if (sess) this.store.mutate((s) => delete s.sessions[sess.hash]);
-    res.cookies.push(cookie(COOKIE.session, '', 0));
+    const secure = requestSecure(req);
+    const names = cookieNames(req);
+    res.cookies.push(cookie(names.session, '', 0, { secure }));
+    res.cookies.push(cookie(COOKIE_HTTPS.session, '', 0, { secure: true }));
+    res.cookies.push(cookie(COOKIE_HTTP.session, '', 0, { secure: false }));
   }
 
   revokeAllSessions(actor) {

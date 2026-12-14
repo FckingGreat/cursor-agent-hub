@@ -3,7 +3,7 @@ import { scanLocalChats } from './chat-scan.js';
 import { safe } from './redact.js';
 import { log } from './log.js';
 
-const OUTBOX_MAX = 500;
+const OUTBOX_MAX = 50_000;
 const DEDICATED_TOOLS = /shell|terminal|bash|command|write|edit|replace|delete|notebook/i;
 
 function formatMessages(msgs, mid) {
@@ -51,12 +51,16 @@ export class NodeSide {
     this.syncChats().catch((e) => log.warn('chat sync failed', e.message));
   }
 
-  /** Pull existing Cursor / Grok Build chats into the hub once per connection. */
-  async syncChats() {
-    if (this.synced || this.syncing || !this.link) return;
+  /** Pull existing Cursor / Grok Build chats into the hub (full history). */
+  async syncChats({ force = false } = {}) {
+    if ((!force && this.synced) || this.syncing || !this.link) return;
+    if (process.env.AGENT_HUB_NO_CHAT_SCAN === '1') {
+      this.synced = true;
+      return;
+    }
     this.syncing = true;
     try {
-      const chats = scanLocalChats();
+      const chats = await scanLocalChats();
       for (const chat of chats) {
         this.meta.set(chat.agentKey, { workspace: chat.workspace });
         if (chat.workspace) this.lastByWorkspace.set(chat.workspace, chat.agentKey);
@@ -75,6 +79,7 @@ export class NodeSide {
           ts: chat.updated, imported: true, ev: { kind: 'session_end', reason: 'imported' },
         });
       }
+      this.send({ t: 'sync_done', count: chats.length });
       this.synced = true;
       if (chats.length) log.info(`pushed ${chats.length} existing chats to hub`);
     } finally {

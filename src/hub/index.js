@@ -6,11 +6,12 @@ import { b64u, NonceCache, rand, randomId, sha256, unb64u } from '../crypto.js';
 import { log } from '../log.js';
 import { encodeLink, hubWelcome, SecureLink, verifyClientHello } from '../protocol.js';
 import { clip } from '../redact.js';
-import { Auth, parseCookies, COOKIE } from './auth.js';
+import { Auth, parseCookies, COOKIE, readGateCookie } from './auth.js';
 import { buildApi } from './api.js';
 import { Bot } from './bot.js';
 import { clientIp, createServer } from './http.js';
 import { bumpStats, LIMITS } from './state.js';
+import { lanIPv4, openFirewallPorts, primaryLanIP } from '../net-util.js';
 import { NamedTunnel, QuickTunnel, ensureCloudflared, normalizeTunnelMode, waitReachable } from './tunnel.js';
 
 const FIELD_MAX = { text: 20000, output: 6000, command: 4000, input: 3000, file: 500, old: 6000, new: 6000 };
@@ -68,21 +69,54 @@ export class Hub {
   }
 
   // ---------- lifecycle ----------
+  ensurePanelGate() {
+    if (this.secrets.panelGate && /^[A-Za-z0-9_-]{20,80}$/.test(this.secrets.panelGate)) return this.secrets.panelGate;
+    this.secrets.panelGate = b64u(rand(24));
+    this.persist?.();
+    return this.secrets.panelGate;
+  }
+
+  /** http://IP:port/s/<gate> for each LAN address (+ publicUrl/tunnel if any). */
+  panelLinks() {
+    const gate = this.secrets.panelGate;
+    const port = this.cfg.hubPort;
+    const links = [];
+    if (gate) {
+      for (const ip of lanIPv4()) links.push(`http://${ip}:${port}/s/${gate}`);
+      links.push(`http://127.0.0.1:${port}/s/${gate}`);
+    }
+    if (this.net.publicUrl) links.unshift(this.net.publicUrl.replace(/\/$/, '') + (gate ? `/s/${gate}` : ''));
+    else if (this.tunnelUrl) links.unshift(this.tunnelUrl.replace(/\/$/, '') + (gate ? `/s/${gate}` : ''));
+    return [...new Set(links)];
+  }
+
   async start() {
     this.ensureSelf();
+    this.ensurePanelGate();
+    // Bind panel to all interfaces; without /s/<gate> cookie the UI is 404
+    if (!this.net.publicHost) {
+      const lan = primaryLanIP();
+      if (lan) {
+        this.store.mutate((s) => {
+          s.settings.network = { ...(s.settings.network || {}), publicHost: lan, publicUrl: s.settings.network?.publicUrl || null };
+        });
+      }
+    }
     const router = buildApi(this);
     this.server = createServer({
       router,
       authenticate: (req) => this.auth.getSession(req),
       onUpgrade: (req, socket, head) => this.handleUpgrade(req, socket, head),
+      gateToken: this.secrets.panelGate,
     });
     this.wssNodes = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
     this.wssLive = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     await new Promise((resolve, reject) => {
       this.server.once('error', reject);
-      this.server.listen(this.cfg.hubPort, '127.0.0.1', resolve);
+      this.server.listen(this.cfg.hubPort, '0.0.0.0', resolve);
     });
-    log.info(`hub panel listening on 127.0.0.1:${this.cfg.hubPort}`);
+    log.info(`hub panel listening on 0.0.0.0:${this.cfg.hubPort} (secret link required)`);
+    openFirewallPorts([this.cfg.hubPort, this.cfg.gatewayPort]);
     await this.applyGateway();
     await this.startTunnel();
     this.bot.start();
@@ -128,7 +162,9 @@ export class Hub {
   /** Panel URL and node endpoints; pushes endpoint changes to every connected agent. */
   updateUrls() {
     const n = this.net;
-    this.url = n.publicUrl || this.tunnelUrl || `http://127.0.0.1:${this.cfg.hubPort}`;
+    const gate = this.secrets.panelGate;
+    const base = n.publicUrl || this.tunnelUrl || (n.publicHost ? `http://${n.publicHost}:${this.cfg.hubPort}` : `http://127.0.0.1:${this.cfg.hubPort}`);
+    this.url = gate ? `${String(base).replace(/\/$/, '')}/s/${gate}` : base;
     const eps = this.endpoints();
     const key = eps.join(' ');
     if (key !== this.lastEndpoints) {
@@ -143,15 +179,21 @@ export class Hub {
     const n = this.net;
     const out = [];
     if (n.publicHost) out.push(`ws://${n.publicHost}:${this.cfg.gatewayPort}`);
+    if (n.publicHost) out.push(`ws://${n.publicHost}:${this.cfg.hubPort}`);
     if (n.publicUrl) out.push(n.publicUrl.replace(/^http/, 'ws').replace(/\/$/, ''));
     if (this.tunnelUrl) out.push(this.tunnelUrl.replace(/^https/, 'wss'));
-    if (!out.length) out.push(`ws://127.0.0.1:${this.cfg.hubPort}`);
-    return [...new Set(out)];
+    for (const ip of lanIPv4()) {
+      out.push(`ws://${ip}:${this.cfg.gatewayPort}`);
+      out.push(`ws://${ip}:${this.cfg.hubPort}`);
+    }
+    // Always keep loopback so same-machine agents and tests can connect
+    out.push(`ws://127.0.0.1:${this.cfg.hubPort}`);
+    return [...new Set(out)].slice(0, 12);
   }
 
   /** Direct listener for agents on other machines: serves nothing but /node. */
   async applyGateway() {
-    const want = !!this.net.publicHost;
+    const want = !!(this.net.publicHost || lanIPv4().length);
     if (want && !this.gateway) {
       const gw = http.createServer((req, res) => {
         res.writeHead(404);
@@ -218,6 +260,13 @@ export class Hub {
       return;
     }
     if (path === '/api/live') {
+      const ra = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+      const loop = ra === '127.0.0.1' || ra === '::1';
+      if (this.secrets.panelGate && !loop && readGateCookie(req) !== this.secrets.panelGate) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const origin = req.headers.origin;
       const sess = this.auth.getSession(req);
       if (!sess || !origin || new URL(origin).host !== req.headers.host) {
@@ -407,6 +456,9 @@ export class Hub {
     switch (m?.t) {
       case 'event':
         return this.ingest(nodeId, m);
+      case 'sync_done':
+        log.info(`chat import from ${nodeId}: ${m.count || 0} chats`);
+        return this.broadcast({ type: 'state' });
       case 'ack':
         return this.ack(nodeId, m.agentKey, m.ids);
       case 'ping':
@@ -444,10 +496,6 @@ export class Hub {
           created: when, lastActivity: when, hold: false, holdMinutes: s.settings.holdDefaultMinutes,
           pinned: false, unread: 0, model: null, lastText: '', holdUntil: null,
         };
-      } else if (imported && (s.feeds[agentId] || []).length > 0) {
-        // already have history (previous import or live hooks) — do not re-import
-        skipBroadcast = true;
-        return;
       }
       if (title && !agent.title) agent.title = String(title).replace(/\s+/g, ' ').slice(0, 80);
       agent.lastActivity = Math.max(agent.lastActivity || 0, e.ts);
@@ -488,8 +536,10 @@ export class Hub {
       if (feed.length > LIMITS.feedPerAgent) feed.splice(0, feed.length - LIMITS.feedPerAgent);
     });
     if (skipBroadcast || !agent) return;
+    // Imported history: skip per-event WS spam; node sends sync_done at the end
+    if (imported) return;
     this.broadcast({ type: 'event', agentId, event: e, agent: this.agentView(agent) });
-    if (!imported && e.kind === 'stop' && e.status === 'completed') this.bot.notifyAgentStop(agent, e).catch((err) => log.warn('notify failed', err.message));
+    if (e.kind === 'stop' && e.status === 'completed') this.bot.notifyAgentStop(agent, e).catch((err) => log.warn('notify failed', err.message));
   }
 
   agentView(a) {
@@ -667,6 +717,7 @@ export class Hub {
       hub: {
         id: this.s.hubId, name: this.cfg.nodeName, repo: this.cfg.repo || DEFAULT_REPO, url: this.url, tunnelUrl: this.tunnelUrl,
         tunnelMode: normalizeTunnelMode(this.cfg.tunnel), tunnelHasToken: !!this.secrets.tunnelToken,
+        panelLinks: this.panelLinks(), hubPort: this.cfg.hubPort,
         endpoints: this.endpoints(), network: this.net, gatewayPort: this.cfg.gatewayPort, since: this.startedAt, version: VERSION,
         keyHint: this.s.admin.keyHint, keyCreatedAt: this.s.admin.keyCreatedAt,
       },

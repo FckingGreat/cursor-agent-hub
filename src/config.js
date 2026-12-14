@@ -117,6 +117,7 @@ export function loadConfig() {
     stateKey: s.stateKey ? unb64u(s.stateKey) : null,
     nodeKey: s.nodeKey ? unb64u(s.nodeKey) : null,
     tunnelToken: typeof s.tunnelToken === 'string' && s.tunnelToken ? s.tunnelToken : null,
+    panelGate: typeof s.panelGate === 'string' && s.panelGate ? s.panelGate : null,
   };
   return { cfg, secrets };
 }
@@ -129,6 +130,7 @@ export function saveConfig(cfg, secrets) {
       stateKey: secrets.stateKey ? b64u(secrets.stateKey) : null,
       nodeKey: secrets.nodeKey ? b64u(secrets.nodeKey) : null,
       tunnelToken: secrets.tunnelToken || null,
+      panelGate: secrets.panelGate || null,
     })),
   };
   writeSecureFile(paths.config, JSON.stringify(payload, null, 2));

@@ -38,6 +38,9 @@ export class Daemon {
       nodeName: this.cfg.nodeName,
       mode: this.mode,
       panelUrl: this.hub?.url || null,
+      panelLinks: this.hub?.panelLinks?.() || [],
+      hubPort: this.cfg.hubPort,
+      gatewayPort: this.cfg.gatewayPort,
       endpoints: this.isHub ? this.hub?.endpoints() || [] : this.cfg.endpoints,
       connectedVia: this.endpoint,
       hubName: this.isHub ? this.cfg.nodeName : this.cfg.hubName,
@@ -92,6 +95,11 @@ export class Daemon {
         return { ok: true, url: hub.url, endpoints: hub.endpoints() };
       case 'tunnel':
         return hub.setTunnel({ mode: body.mode, token: body.token, clearToken: body.clearToken }, 'cli');
+      case 'sync-chats': {
+        this.node.synced = false;
+        await this.node.syncChats({ force: true });
+        return { ok: true };
+      }
       default:
         return { error: 'unknown action' };
     }

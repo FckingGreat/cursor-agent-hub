@@ -4,7 +4,7 @@ import { paths, writeSecureFile } from '../config.js';
 import { open, randomId, seal, sha256 } from '../crypto.js';
 
 export const LIMITS = {
-  feedPerAgent: 150,
+  feedPerAgent: 8000,
   audit: 3000,
   notifyMap: 400,
   agentsOfflineDays: 30,

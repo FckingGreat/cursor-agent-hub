@@ -1,7 +1,8 @@
 import { DEFAULT_REPO, hasConfig, saveConfig } from './config.js';
-import { rand, randomId } from './crypto.js';
+import { b64u, rand, randomId } from './crypto.js';
 import { newAccessKey } from './hub/auth.js';
 import { emptyState, writeState } from './hub/state.js';
+import { primaryLanIP } from './net-util.js';
 import { enroll } from './node-client.js';
 import { decodeLink } from './protocol.js';
 
@@ -12,14 +13,19 @@ export function initHub({ nodeName, repo, force = false, cfg = {}, network = {} 
   if (hasConfig() && !force) throw new Error('Agent Hub уже настроен на этой машине. Используйте --force, чтобы создать хаб заново (все данные будут потеряны).');
   const stateKey = rand(32);
   const nodeId = randomId(9);
-  const saved = saveConfig({ role: 'hub', nodeId, nodeName, repo: repo || DEFAULT_REPO, ...cfg }, { stateKey });
+  const panelGate = b64u(rand(24));
+  const lan = network.publicHost || primaryLanIP();
+  const saved = saveConfig({ role: 'hub', nodeId, nodeName, repo: repo || DEFAULT_REPO, ...cfg }, { stateKey, panelGate });
   const st = emptyState();
   const { key, admin } = newAccessKey();
   st.admin = admin;
-  st.settings.network = { publicHost: network.publicHost || null, publicUrl: network.publicUrl?.replace(/\/$/, '') || null };
+  st.settings.network = {
+    publicHost: lan || null,
+    publicUrl: network.publicUrl?.replace(/\/$/, '') || null,
+  };
   st.v = 1;
   writeState(stateKey, st);
-  return { key, cfg: saved };
+  return { key, cfg: saved, panelGate, lan };
 }
 
 /** Connects this machine to a hub with a link generated in the panel. */

@@ -123,7 +123,7 @@ function stopDaemon() {
   return stopped;
 }
 
-function printKeyBlock(key, url) {
+function printKeyBlock(key, url, links = []) {
   console.log('');
   console.log('==================== AGENT HUB ====================');
   console.log('Ключ доступа к панели (показывается один раз, сохраните его):');
@@ -131,6 +131,11 @@ function printKeyBlock(key, url) {
   console.log(`    ${key}`);
   console.log('');
   if (url) console.log(`Панель: ${url}`);
+  if (links?.length) {
+    console.log('');
+    console.log('Секретные ссылки (без них с сети панель не открывается):');
+    for (const l of links) console.log(`    ${l}`);
+  }
   console.log('===================================================');
 }
 
@@ -213,8 +218,14 @@ const commands = {
     process.on('SIGTERM', stop);
     waitDaemon().then((st) => {
       if (st?.role !== 'hub') return console.log(`\nАгент запущен, состояние: ${st?.mode || 'неизвестно'}. Остановить: Ctrl+C`);
-      if (firstKey) printKeyBlock(firstKey, st.panelUrl);
-      else console.log(`\nПанель: ${st.panelUrl || '(адрес ещё не готов: agent-hub url)'}`);
+      if (firstKey) printKeyBlock(firstKey, st.panelUrl, st.panelLinks);
+      else {
+        console.log(`\nПанель: ${st.panelUrl || '(адрес ещё не готов: agent-hub url)'}`);
+        if (st.panelLinks?.length) {
+          console.log('Секретные ссылки:');
+          for (const l of st.panelLinks) console.log(`  ${l}`);
+        }
+      }
       console.log('Хаб работает, пока открыто это окно (Ctrl+C - остановить). Автозапуск: agent-hub service install');
       return undefined;
     });
@@ -264,7 +275,17 @@ const commands = {
       return;
     }
     console.log(`Панель: ${st.panelUrl || '(ещё запускается)'}`);
+    if (st.panelLinks?.length) {
+      console.log('Секретные ссылки:');
+      for (const l of st.panelLinks) console.log(`  ${l}`);
+    }
+    console.log(`Порты: панель ${st.hubPort || 47822}, агенты ${st.endpoints?.find((e) => /:47823|:/.test(e)) || st.gatewayPort || 47823}`);
     console.log(`Адреса для агентов: ${(st.endpoints || []).join(', ')}`);
+  },
+
+  async 'sync-chats'() {
+    const r = await action({ action: 'sync-chats' });
+    ok(`Импорт чатов: ${r.count ?? '?'} (полная история Cursor / Grok Build)`);
   },
 
   async link() {
@@ -463,8 +484,11 @@ const commands = {
   tunnel named --token T --url https://hub.example.com
                                      постоянный Cloudflare Tunnel (рекомендуется)
   tunnel none | tunnel quick         без туннеля | временный trycloudflare (домен плывёт)
+  sync-chats                         заново подтянуть все чаты Cursor / Grok Build
   logs                               последние строки лога
-  uninstall [--purge]                удалить автозапуск, хуки (и данные)`);
+  uninstall [--purge]                удалить автозапуск, хуки (и данные)
+
+Порты по умолчанию: панель 47822, шлюз агентов 47823 (не 80). Смена: --hub-port / agent-hub set hubPort N`);
   },
 };
 

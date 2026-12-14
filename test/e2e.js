@@ -35,7 +35,7 @@ const M = {
   B: { home: join(TMP, 'b'), local: 47911 },
   C: { home: join(TMP, 'c'), local: 47921 },
 };
-const envFor = (n) => ({ ...process.env, AGENT_HUB_NO_DPAPI: '1', AGENT_HUB_HOME: n.home });
+const envFor = (n) => ({ ...process.env, AGENT_HUB_NO_DPAPI: '1', AGENT_HUB_NO_CHAT_SCAN: '1', AGENT_HUB_HOME: n.home });
 
 function cliRaw(n, args, { cwd } = {}) {
   return new Promise((resolve) => {
@@ -250,7 +250,7 @@ async function main() {
   const l1 = await P.req('/api/links', { body: { label: 'server B', folder: 'new', maxUses: 1, ttlHours: 1 } });
   check(l1.status === 200 && l1.body.link.startsWith('ahl1.'), 'connection link created');
   const dl = decodeLink(l1.body.link);
-  check(dl.endpoints[0] === `ws://127.0.0.1:${M.A.hub}` && dl.secret.length === 32, 'link carries hub endpoints and a 256-bit secret');
+  check(dl.endpoints.includes(`ws://127.0.0.1:${M.A.hub}`) && dl.secret.length === 32, 'link carries hub endpoints and a 256-bit secret');
   const j1 = await cliRaw(M.B, ['join', l1.body.link, '--name', 'node-B', '--yes', '--no-hooks', '--no-service', '--local-port', String(M.B.local)]);
   check(j1.status === 0, 'machine B joined with the link', j1.out);
   const reuse = await cliRaw(M.C, ['join', l1.body.link, '--name', 'node-C', '--yes', '--no-hooks', '--no-service', '--local-port', String(M.C.local)]);
@@ -407,7 +407,7 @@ async function main() {
   // ---------- network / gateway ----------
   console.log('\n[9] direct gateway for agents');
   const net = await P.req('/api/network', { body: { publicHost: '127.0.0.1', publicUrl: null } });
-  check(net.status === 200 && net.body.endpoints[0] === `ws://127.0.0.1:${M.A.gw}`, 'gateway endpoint enabled');
+  check(net.status === 200 && net.body.endpoints.includes(`ws://127.0.0.1:${M.A.gw}`), 'gateway endpoint enabled');
   check(await waitFor(() => nodeSecrets(M.B).cfg.endpoints.includes(`ws://127.0.0.1:${M.A.gw}`), 8000, 'endpoints push'), 'new endpoints pushed to connected agents');
   const gwRoot = await fetch(`http://127.0.0.1:${M.A.gw}/`).then((r) => r.status, () => 0);
   const gwApi = await fetch(`http://127.0.0.1:${M.A.gw}/api/state`).then((r) => r.status, () => 0);

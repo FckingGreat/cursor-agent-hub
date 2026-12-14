@@ -1696,9 +1696,12 @@ function NetworkSettings() {
     }
   };
   const stable = !!(n.publicHost || n.publicUrl || data.hub.tunnelMode === 'named');
+  const links = data.hub.panelLinks || [];
   return html`<div class="glass panel settings">
     <h3><${Icon} n="globe" /> Адреса хаба</h3>
     <div class="set-row"><span>Панель</span><span class="row gap min0"><code class="ellipsis">${data.hub.url}</code><button class="icon-btn sm" onClick=${() => copy(data.hub.url, 'Адрес скопирован')}><${Icon} n="copy" s=${14} /></button></span></div>
+    <div class="set-row"><span>Порты</span><span class="muted">панель <code>${data.hub.hubPort || 47822}</code> · агенты <code>${data.hub.gatewayPort}</code></span></div>
+    ${links.length ? html`<div class="set-row top"><span>Секретные ссылки<small>Без них с телефона/другой машины панель отдаёт 404. С localhost открывается и так.</small></span><span class="ep-list">${links.map((e) => html`<code class="ellipsis" title=${e}>${e}</code>`)}</span></div>` : null}
     <div class="set-row top"><span>Для агентов</span><span class="ep-list">${data.hub.endpoints.map((e) => html`<code>${e}</code>`)}</span></div>
     ${!stable && data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Сейчас временный trycloudflare. После перезагрузки машины домен сменится. Для постоянства: именованный Cloudflare Tunnel или прямой IP ниже.</span></div>` : null}
     ${!stable && !data.hub.tunnelUrl ? html`<div class="notice warn"><${Icon} n="alert" s=${16} /><span>Хаб доступен только с этой машины. Укажите IP/домен или настройте именованный туннель Cloudflare.</span></div>` : null}

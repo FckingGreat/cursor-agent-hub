@@ -1,12 +1,11 @@
 // Discovers existing Cursor / Grok Build chats on this machine and turns them into hub events.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import os from 'node:os';
 import { basename, join } from 'node:path';
 import { log } from './log.js';
 
-const MAX_CHATS = 80;
-const MAX_EVENTS = 48;
-const MAX_LINE = 120_000;
+const MAX_LINE = 500_000;
 
 const GROK_SESSIONS = () => join(os.homedir(), '.grok', 'agent-host-daemon', 'sessions');
 const GROK_PROJECTS = () => join(os.homedir(), '.grok', 'agent-host-daemon', 'projects');
@@ -24,7 +23,7 @@ function workspaceFromSlug(slug) {
   return null;
 }
 
-function readJson(p) {
+function readJsonSafe(p) {
   try {
     return JSON.parse(readFileSync(p, 'utf8'));
   } catch {
@@ -59,36 +58,32 @@ function parseTimestamp(line, fallback) {
   return fallback;
 }
 
-/** Reads a transcript jsonl and returns [{ts, ev}] capped. */
-export function parseTranscript(file, { created = Date.now(), maxEvents = MAX_EVENTS } = {}) {
-  let raw;
+/** Reads a transcript jsonl fully (no event cap). Streams line-by-line for large files. */
+export async function parseTranscript(file, { created = Date.now() } = {}) {
+  const events = [];
+  let ts = created;
   try {
-    raw = readFileSync(file, 'utf8');
+    const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line || line.length > MAX_LINE) continue;
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const role = row.role || row.type;
+      const rawText = contentText(row.message || row);
+      const text = stripMarkup(rawText);
+      if (!text) continue;
+      ts = parseTimestamp(rawText, ts + 1);
+      if (role === 'user') events.push({ ts, ev: { kind: 'user_prompt', text } });
+      else if (role === 'assistant') events.push({ ts, ev: { kind: 'agent_response', text } });
+    }
   } catch {
     return [];
   }
-  const events = [];
-  let ts = created;
-  for (const line of raw.split('\n')) {
-    if (!line || line.length > MAX_LINE) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const role = row.role || row.type;
-    const text = stripMarkup(contentText(row.message || row));
-    if (!text) continue;
-    ts = parseTimestamp(contentText(row.message || row), ts + 1);
-    if (role === 'user') events.push({ ts, ev: { kind: 'user_prompt', text } });
-    else if (role === 'assistant') events.push({ ts, ev: { kind: 'agent_response', text } });
-  }
-  if (events.length <= maxEvents) return events;
-  // keep the first prompt and the most recent tail
-  const first = events.find((e) => e.ev.kind === 'user_prompt') || events[0];
-  const rest = events.filter((e) => e !== first).slice(-(maxEvents - 1));
-  return [first, ...rest];
+  return events;
 }
 
 function findTranscript(sessionId) {
@@ -113,13 +108,13 @@ function findTranscript(sessionId) {
   return null;
 }
 
-function fromGrokSessions() {
+async function fromGrokSessions() {
   const root = GROK_SESSIONS();
   if (!existsSync(root)) return [];
   const out = [];
   for (const name of readdirSync(root)) {
-    const meta = readJson(join(root, name, 'meta.json'));
-    if (!meta?.sessionId || meta.isArchived) continue;
+    const meta = readJsonSafe(join(root, name, 'meta.json'));
+    if (!meta?.sessionId) continue;
     const id = String(meta.sessionId).slice(0, 120);
     const tr = findTranscript(id);
     const workspace = (Array.isArray(meta.workspacePaths) && meta.workspacePaths[0])
@@ -127,16 +122,15 @@ function fromGrokSessions() {
       || '';
     const created = Number(meta.createdAtMs) || Date.now();
     const updated = Number(meta.updatedAtMs) || (tr && existsSync(tr.file) ? statSync(tr.file).mtimeMs : created);
-    const events = tr ? parseTranscript(tr.file, { created, maxEvents: MAX_EVENTS }) : [];
-    if (!events.length && !meta.title) continue; // skip empty subagent shells
+    const events = tr ? await parseTranscript(tr.file, { created }) : [];
+    if (!events.length && !meta.title) continue;
     const title = String(meta.title || events.find((e) => e.ev.kind === 'user_prompt')?.ev.text || 'Чат').slice(0, 80);
-    out.push({ agentKey: id, workspace, title, created, updated, events });
+    out.push({ agentKey: id, workspace, title, created, updated, events, archived: !!meta.isArchived });
   }
   return out;
 }
 
-function fromCursorTranscriptsOnly() {
-  // Sessions without Grok meta (older Cursor installs)
+async function fromCursorTranscriptsOnly() {
   const root = CURSOR_PROJECTS();
   if (!existsSync(root)) return [];
   const out = [];
@@ -158,13 +152,19 @@ function fromCursorTranscriptsOnly() {
     }
     const workspace = workspaceFromSlug(d.name) || d.name;
     for (const c of chats) {
-      if (!c.isDirectory()) continue;
-      const id = c.name.slice(0, 120);
+      let file = null;
+      let id = null;
+      if (c.isDirectory()) {
+        id = c.name.slice(0, 120);
+        file = join(trDir, id, `${id}.jsonl`);
+        if (!existsSync(file)) continue;
+      } else if (c.isFile() && c.name.endsWith('.jsonl')) {
+        id = c.name.replace(/\.jsonl$/i, '').slice(0, 120);
+        file = join(trDir, c.name);
+      } else continue;
       if (!/^[0-9a-f-]{16,80}$/i.test(id)) continue;
-      const file = join(trDir, id, `${id}.jsonl`);
-      if (!existsSync(file)) continue;
       const st = statSync(file);
-      const events = parseTranscript(file, { created: st.birthtimeMs || st.mtimeMs, maxEvents: MAX_EVENTS });
+      const events = await parseTranscript(file, { created: st.birthtimeMs || st.mtimeMs });
       if (!events.length) continue;
       out.push({
         agentKey: id,
@@ -179,12 +179,12 @@ function fromCursorTranscriptsOnly() {
   return out;
 }
 
-/** Returns chats newest-first, capped. Dedupes by agentKey (Grok meta wins). */
-export function scanLocalChats({ limit = MAX_CHATS } = {}) {
+/** Returns all local chats newest-first. Dedupes by agentKey (Grok meta wins). */
+export async function scanLocalChats() {
   const map = new Map();
-  for (const chat of fromCursorTranscriptsOnly()) map.set(chat.agentKey, chat);
-  for (const chat of fromGrokSessions()) map.set(chat.agentKey, chat);
-  const list = [...map.values()].sort((a, b) => b.updated - a.updated).slice(0, limit);
+  for (const chat of await fromCursorTranscriptsOnly()) map.set(chat.agentKey, chat);
+  for (const chat of await fromGrokSessions()) map.set(chat.agentKey, chat);
+  const list = [...map.values()].sort((a, b) => b.updated - a.updated);
   log.info(`chat-scan: ${list.length} local chats`);
   return list;
 }

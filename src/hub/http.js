@@ -2,6 +2,7 @@ import http from 'node:http';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { ROOT } from '../config.js';
+import { gateCookie, readGateCookie } from './auth.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -45,12 +46,13 @@ export function securityHeaders(req) {
   };
 }
 
-/** Client IP: we only listen on loopback, so the sole proxy in front of us is cloudflared. */
+/** Prefer cf-connecting-ip only from loopback (cloudflared) or when already behind our own trust. */
 export function clientIp(req) {
   const ra = req.socket.remoteAddress || '';
   const loop = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
   const cf = req.headers['cf-connecting-ip'];
-  return loop && typeof cf === 'string' && cf.length < 64 ? cf : ra;
+  if (loop && typeof cf === 'string' && cf.length < 64) return cf;
+  return ra.replace(/^::ffff:/, '');
 }
 
 function loadStatic() {
@@ -142,9 +144,11 @@ export class Router {
 /**
  * opts per route: { auth: bool (default true), csrf: bool (default true for non-GET) }
  * authenticate(req) -> session | null
+ * gateToken: unguessable panel link secret; without cookie/path the panel is 404
  */
-export function createServer({ router, authenticate, onUpgrade }) {
+export function createServer({ router, authenticate, onUpgrade, gateToken = null }) {
   const statics = loadStatic();
+  const GATE_RE = /^\/s\/([A-Za-z0-9_-]{20,80})\/?$/;
   const server = http.createServer(async (req, res) => {
     const headers = securityHeaders(req);
     const cookies = [];
@@ -165,6 +169,24 @@ export function createServer({ router, authenticate, onUpgrade }) {
       const pathname = url.pathname;
 
       if (pathname === '/healthz') return send(200, { ok: true });
+
+      // Secret panel link: /s/<token> sets a gate cookie and redirects to /
+      if (gateToken && GATE_RE.test(pathname)) {
+        const tok = GATE_RE.exec(pathname)[1];
+        if (tok !== gateToken) return send(404, { error: 'Не найдено' });
+        cookies.push(gateCookie(req, gateToken));
+        return send(302, '', { Location: '/' });
+      }
+
+      // From the network: panel only after secret link. Real TCP loopback is open for local admin / tests
+      // (do not use req.ip here — it may be cf-connecting-ip from a loopback proxy).
+      // Agents always use /node (separate crypto), never the panel routes.
+      if (gateToken && pathname !== '/node') {
+        const ra = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+        const loop = ra === '127.0.0.1' || ra === '::1';
+        const gateOk = readGateCookie(req) === gateToken;
+        if (!loop && !gateOk) return send(404, { error: 'Не найдено' });
+      }
 
       if (pathname.startsWith('/api/')) {
         const m = router.match(req.method, pathname);
@@ -188,6 +210,8 @@ export function createServer({ router, authenticate, onUpgrade }) {
         }
         const body = isWrite ? await readBody(req) : null;
         const out = await route.handler({ req, res: { cookies }, params, query: url.searchParams, body, session });
+        // Always refresh gate cookie on successful panel use so LAN sessions stay unlocked
+        if (gateToken && readGateCookie(req) === gateToken) cookies.push(gateCookie(req, gateToken));
         return send(out?.status || 200, out?.body ?? out ?? { ok: true });
       }
 
