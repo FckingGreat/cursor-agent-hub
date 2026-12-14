@@ -50,6 +50,7 @@ const store = {
   feeds: {},
   live: false,
   subs: new Set(),
+  _notifyTimer: null,
   set(patch) {
     // live-only updates must not rebuild the whole Shell (black flash on iPhone)
     if (patch && Object.keys(patch).length === 1 && 'live' in patch) {
@@ -58,8 +59,13 @@ const store = {
       return;
     }
     Object.assign(this, patch);
-    this.subs.forEach((f) => f());
     if ('live' in (patch || {})) liveBus.forEach((f) => f(this.live));
+    // Coalesce bursts of WS events into one paint (critical on iPhone)
+    if (this._notifyTimer) return;
+    this._notifyTimer = setTimeout(() => {
+      this._notifyTimer = null;
+      this.subs.forEach((f) => f());
+    }, 0);
   },
   upsertAgent(a) {
     if (!this.data || !a) return;
@@ -618,7 +624,7 @@ function BottomNav({ route }) {
 // ============ chats list ============
 const chatHref = (id) => `#/chat/${encodeURIComponent(id)}`;
 
-function AgentCard({ a, active }) {
+function AgentCard({ a, active, lite = false }) {
   const { data } = useStore();
   const p = data.projects.find((x) => x.id === a.projectId);
   const st = STATUS[a.status] || STATUS.idle;
@@ -628,15 +634,15 @@ function AgentCard({ a, active }) {
         <span class=${`status-dot ${st.cls} ${a.nodeOnline ? '' : 'offline'}`}></span>
         <b class="grow ellipsis">${a.title || 'Новый чат'}</b>
         ${a.pinned ? html`<span class="pin" title="Закреплён"><${Icon} n="pin" s=${13} /></span>` : null}
+        ${a.unread ? html`<span class="badge">${a.unread}</span>` : null}
         <span class="time">${ago(a.lastActivity)}</span>
       </div>
       <div class="meta ellipsis">${p?.name || 'проект'} · ${a.nodeName}${a.nodeOnline ? '' : ' (офлайн)'} · <span class=${st.cls}>${st.label}</span></div>
-      ${a.lastText ? html`<div class="preview">${a.lastText.replace(/[#*`>_]/g, '').slice(0, 140)}</div>` : null}
-      <div class="row tags">
+      ${!lite && a.lastText ? html`<div class="preview">${a.lastText.replace(/[#*`>_]/g, '').slice(0, 140)}</div>` : null}
+      ${!lite ? html`<div class="row tags">
         ${a.hold ? html`<span class="tag accent"><${Icon} n="radio" s=${12} /> на связи</span>` : null}
         ${a.queued ? html`<span class="tag"><${Icon} n="clock" s=${12} /> в очереди: ${a.queued}</span>` : null}
-        ${a.unread ? html`<span class="badge">${a.unread}</span>` : null}
-      </div>
+      </div>` : null}
     </a>`;
 }
 
@@ -673,7 +679,7 @@ function ProjectGroup({ p, agents, activeId }) {
         <span class="muted small ellipsis">${node?.name || ''}</span>
         <button class="icon-btn sm" onClick=${(e) => { e.preventDefault(); editProject(p); }} title="Переместить или переименовать"><${Icon} n="more" s=${16} /></button>
       </header>
-      ${agents.map((a) => html`<${AgentCard} a=${a} active=${a.id === activeId} key=${a.id} />`)}
+      ${agents.map((a) => html`<${AgentCard} a=${a} active=${a.id === activeId} lite=${isMobile()} key=${a.id} />`)}
       ${!agents.length ? html`<div class="project-empty">Чатов нет</div>` : null}
     </section>`;
 }
@@ -694,6 +700,7 @@ function AgentsList({ folderId, projectId, activeId }) {
   const folder = folderId && folderId !== 'none' ? data.folders.find((f) => f.id === folderId) : null;
   const project = projectId ? data.projects.find((p) => p.id === projectId) : null;
 
+  const [more, setMore] = useState(false);
   const groups = useMemo(() => {
     const match = (p) => {
       if (projectId) return p.id === projectId;
@@ -707,12 +714,15 @@ function AgentsList({ folderId, projectId, activeId }) {
       const agents = data.agents
         .filter((a) => a.projectId === p.id)
         .filter((a) => filter === 'all' || a.status === filter)
-        .filter((a) => !ql || `${a.title} ${p.name} ${a.nodeName} ${a.lastText}`.toLowerCase().includes(ql))
+        .filter((a) => !ql || `${a.title} ${p.name} ${a.nodeName} ${a.lastText || ''}`.toLowerCase().includes(ql))
         .sort((a, b) => (b.pinned - a.pinned) || (b.lastActivity - a.lastActivity));
       if (agents.length || (!ql && filter === 'all')) out.push({ p, agents, last: agents[0]?.lastActivity || p.created || 0 });
     }
     return out.sort((a, b) => b.last - a.last);
   }, [data, folderId, projectId, q, filter]);
+  const mobile = isMobile();
+  const limit = mobile && !more && !q ? 12 : groups.length;
+  const shown = groups.slice(0, limit);
 
   const chips = [['all', 'Все'], ['working', 'Работают'], ['waiting', 'Ждут'], ['idle', 'Свободны']];
   const title = project ? project.name : folder ? folder.name : folderId === 'none' ? 'Без папки' : 'Чаты';
@@ -726,10 +736,11 @@ function AgentsList({ folderId, projectId, activeId }) {
       <div class="searchbox"><${Icon} n="search" s=${16} /><input placeholder="Поиск по чатам и проектам" value=${q} onInput=${(e) => setQ(e.target.value)} /></div>
       <div class="chips">${chips.map(([k, l]) => html`<button class=${`chip ${filter === k ? 'on' : ''}`} onClick=${() => setFilter(k)}>${l}</button>`)}</div>
       <div class="list-scroll">
-        ${groups.length ? groups.map((g) => html`<${ProjectGroup} p=${g.p} agents=${g.agents} activeId=${activeId} key=${g.p.id} />`)
+        ${shown.length ? shown.map((g) => html`<${ProjectGroup} p=${g.p} agents=${g.agents} activeId=${activeId} key=${g.p.id} />`)
           : html`<div class="empty"><div class="empty-ico"><${Icon} n="chat" s=${26} /></div><b>Пока пусто</b><p>${folder
             ? 'Подключите агента в эту папку или перетащите сюда проект с боковой панели.'
             : 'Чаты появятся, как только в Cursor на подключённых машинах начнётся работа.'}</p></div>`}
+        ${groups.length > limit ? html`<button class="btn wide" style=${{ margin: '8px 4px' }} onClick=${() => setMore(true)}>Ещё проекты (${groups.length - limit})</button>` : null}
       </div>
     </div>`;
 }
@@ -1317,16 +1328,56 @@ function Heatmap({ A }) {
   </div>`;
 }
 
-function Overview() {
+/** Phone overview: no charts/SVG — those were freezing tab switches on iPhone. */
+function OverviewLite() {
   const { data } = useStore();
   const A = useActivity(data.activity);
+  const waiting = data.agents.filter((a) => a.status === 'waiting');
+  const working = data.agents.filter((a) => a.status === 'working').length;
+  const nodes = data.nodes.filter((n) => !n.revoked);
+  const online = nodes.filter((n) => n.online).length;
+  const today = dayStart(Date.now());
+  const todayN = A.sum(today, Date.now() + HOUR);
+  const yesterdayN = A.sum(today - DAY, Date.now() - DAY + 1);
+  const recent = [...data.agents].sort((a, b) => b.lastActivity - a.lastActivity).slice(0, 8);
+  return html`<div class="page"><div class="ov">
+    <div class="m-top"><${Logo} /><b>Agent Hub</b><span class="grow"></span><button class="icon-btn" onClick=${openPalette} title="Поиск"><${Icon} n="search" /></button></div>
+    <section class="ov-head">
+      <span class="ov-label">Активность за сегодня</span>
+      <div class="big">${fmt(todayN)} <small>${plural(todayN, ['событие', 'события', 'событий'])}</small><${Delta} v=${pct(todayN, yesterdayN)} /></div>
+      <div class="ov-sub">
+        <span><span class="status-dot st-working"></span>Работают: <b>${working}</b></span>
+        <span><span class="status-dot st-waiting"></span>Ждут: <b>${waiting.length}</b></span>
+        <span><${Icon} n="server" s=${14} />В сети: <b>${online}/${nodes.length}</b></span>
+      </div>
+      <div class="ov-actions">
+        <button class="btn primary sm" onClick=${() => connectAgent()}><${Icon} n="plug" s=${15} /> Подключить агента</button>
+        <a class="btn sm" href="#/chats"><${Icon} n="arrowUR" s=${15} /> Все чаты</a>
+      </div>
+    </section>
+    ${waiting.length ? html`<div class="card card-pad waiting-card">
+      <div class="card-head"><span class="card-title">Ждут вашего ответа</span><span class="count warn">${waiting.length}</span></div>
+      <div class="cards">${waiting.map((a) => html`<${AgentCard} a=${a} lite key=${a.id} />`)}</div></div>` : null}
+    <div class="card card-pad">
+      <div class="card-head"><span class="card-title">Последние чаты</span><a class="mini-btn" href="#/chats">Все</a></div>
+      <div class="act-list">${recent.length ? recent.map((a) => {
+        const st = STATUS[a.status] || STATUS.idle;
+        const p = data.projects.find((x) => x.id === a.projectId);
+        return html`<a class="act-item" href=${chatHref(a.id)} key=${a.id}>
+          <span class=${`status-dot ${st.cls}`}></span>
+          <span class="grow min0"><b class="ellipsis">${a.title || 'Новый чат'}</b><small class="ellipsis">${p?.name || 'проект'}</small></span>
+          <small class="muted">${ago(a.lastActivity)}</small>
+        </a>`;
+      }) : html`<div class="empty"><p>Чатов пока нет.</p></div>`}</div>
+    </div>
+  </div></div>`;
+}
+
+function Overview() {
+  const { data } = useStore();
+  if (isMobile()) return html`<${OverviewLite} />`;
+  const A = useActivity(data.activity);
   const [range, setRange] = useState('24h');
-  // Heavy charts after first paint — avoids black frame when opening Обзор on iPhone
-  const [charts, setCharts] = useState(false);
-  useEffect(() => {
-    const id = requestAnimationFrame(() => setCharts(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
   const by = (s) => data.agents.filter((a) => a.status === s);
   const waiting = by('waiting');
   const nodes = data.nodes.filter((n) => !n.revoked);
@@ -1334,7 +1385,7 @@ function Overview() {
   const today = dayStart(Date.now());
   const todayN = A.sum(today, Date.now() + HOUR);
   const yesterdayN = A.sum(today - DAY, Date.now() - DAY + 1);
-  const pts = charts ? rangeSeries(A, range) : [];
+  const pts = rangeSeries(A, range);
   const totalRange = pts.reduce((s, p) => s + p.a + p.b, 0);
   const ranges = [['24h', '24 ч', 2], ['7d', '7 дней', 4], ['14d', '14 дней', 1]];
   return html`<div class="page"><div class="ov">
@@ -1357,7 +1408,7 @@ function Overview() {
       <div class="card-head"><span class="card-title">Ждут вашего ответа</span><span class="count warn">${waiting.length}</span></div>
       <div class="cards">${waiting.map((a) => html`<${AgentCard} a=${a} key=${a.id} />`)}</div></div>` : null}
     <${ProjectCards} data=${data} />
-    ${charts ? html`<div class="ov-row2">
+    <div class="ov-row2">
       <div class="card card-pad">
         <div class="card-head"><span class="card-title">Активность агентов</span>
           <div class="seg-mini">${ranges.map(([k, l]) => html`<button class=${`mini-btn ${range === k ? 'on' : ''}`} onClick=${() => setRange(k)}>${l}</button>`)}</div></div>
@@ -1371,7 +1422,7 @@ function Overview() {
       <${RecentList} data=${data} />
       <${Flow} data=${data} />
       <${Heatmap} A=${A} />
-    </div>` : html`<div class="skeleton" style=${{ height: '180px', margin: '12px 0' }}></div>`}
+    </div>
   </div></div>`;
 }
 
@@ -1871,13 +1922,6 @@ function Shell() {
   const { data } = useStore();
   const route = useRoute();
   const mobile = useMobile();
-  // Keep bottom-nav panes mounted so tab switches don't rebuild the tree (black flash on iPhone)
-  const [seen, setSeen] = useState(() => new Set([route.view === 'home' || !route.view ? 'home' : (
-    ['chats', 'chat'].includes(route.view) ? 'chats'
-      : ['folders', 'folder', 'project'].includes(route.view) ? 'folders'
-        : ['settings', 'security'].includes(route.view) ? 'settings'
-          : route.view === 'agents' ? 'agents' : 'home'
-  )]));
   useEffect(() => {
     const stop = connectLive((m) => {
       if (m.type === 'live') return store.set({ live: m.online });
@@ -1912,29 +1956,19 @@ function Shell() {
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
-  const tab = chat || v === 'chats' ? 'chats'
-    : v === 'folder' || v === 'project' || v === 'folders' ? 'folders'
-      : v === 'settings' || v === 'security' ? 'settings'
-        : v === 'agents' ? 'agents'
-          : 'home';
-  useEffect(() => {
-    setSeen((prev) => (prev.has(tab) ? prev : new Set(prev).add(tab)));
-  }, [tab]);
-
+  // Mobile: mount ONLY the active tab (keep-alive re-rendered hidden heavy trees and made lag worse)
   if (mobile && !chat) {
+    let pane;
+    if (v === 'folders') pane = html`<${FoldersMobile} />`;
+    else if (v === 'folder' || v === 'project') {
+      pane = html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />`;
+    } else if (v === 'chats') pane = html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
+    else if (v === 'agents') pane = html`<${Agents} />`;
+    else if (v === 'security') pane = html`<${Security} />`;
+    else if (v === 'settings') pane = html`<${Settings} />`;
+    else pane = html`<${OverviewLite} />`;
     return html`<div class=${`layout ${showList ? 'with-list' : ''} ${v === 'folder' ? 'folder-view' : ''}`}>
-      <div class="content">
-        <div class="body m-panes">
-          <div class=${`m-pane ${tab === 'home' ? 'on' : ''}`}>${seen.has('home') ? html`<${Overview} />` : null}</div>
-          <div class=${`m-pane list-pane ${tab === 'chats' ? 'on' : ''}`}>${seen.has('chats') ? html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />` : null}</div>
-          <div class=${`m-pane ${tab === 'folders' && v === 'folders' ? 'on' : ''}`}>${seen.has('folders') ? html`<${FoldersMobile} />` : null}</div>
-          <div class=${`m-pane list-pane ${tab === 'folders' && (v === 'folder' || v === 'project') ? 'on' : ''}`}>
-            ${seen.has('folders') ? html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />` : null}
-          </div>
-          <div class=${`m-pane ${tab === 'agents' ? 'on' : ''}`}>${seen.has('agents') ? html`<${Agents} />` : null}</div>
-          <div class=${`m-pane ${tab === 'settings' ? 'on' : ''}`}>${seen.has('settings') ? (v === 'security' ? html`<${Security} />` : html`<${Settings} />`) : null}</div>
-        </div>
-      </div>
+      <div class="content"><div class="body">${pane}</div></div>
       <${BottomNav} route=${route} />
       <${Palette} />
     </div>`;
