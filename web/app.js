@@ -205,9 +205,54 @@ function useRoute() {
   return { view: parts[0] || 'home', id: parts[1] || null };
 }
 const go = (h) => {
-  if ((location.hash || '#/') === h) return;
-  location.hash = h;
+  // Always hash-only (#/…). Path changes make iOS PWA show the Safari loading bar.
+  const next = !h || h === '#' ? '#/' : h.startsWith('#') ? h : `#${h}`;
+  if ((location.hash || '#/') === next) return;
+  location.hash = next;
 };
+
+/** In-app hash links without Safari PWA reload chrome. */
+function bindSpaNav() {
+  const onClick = (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target.closest?.('a');
+    if (!a || a.target === '_blank' || a.hasAttribute('download')) return;
+    const href = a.getAttribute('href') || '';
+    if (!href.startsWith('#') || href.startsWith('#!')) return;
+    e.preventDefault();
+    go(href === '#' ? '#/' : href);
+  };
+  // Classic iOS hack: before click, make href look like a pure hash so Safari does not show the loading bar
+  const onTouchEnd = (e) => {
+    const a = e.target.closest?.('a');
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (!href.startsWith('#') || href.startsWith('#!') || a.dataset.ahHref) return;
+    a.dataset.ahHref = href;
+    a.setAttribute('href', '#!');
+    setTimeout(() => {
+      if (a.dataset.ahHref) {
+        a.setAttribute('href', a.dataset.ahHref);
+        delete a.dataset.ahHref;
+      }
+    }, 500);
+  };
+  const onClickRestore = (e) => {
+    const a = e.target.closest?.('a');
+    if (a?.dataset.ahHref) {
+      a.setAttribute('href', a.dataset.ahHref);
+      delete a.dataset.ahHref;
+    }
+  };
+  document.addEventListener('click', onClickRestore, true);
+  document.addEventListener('click', onClick, true);
+  document.addEventListener('touchend', onTouchEnd, { capture: true, passive: true });
+  return () => {
+    document.removeEventListener('click', onClickRestore, true);
+    document.removeEventListener('click', onClick, true);
+    document.removeEventListener('touchend', onTouchEnd, true);
+  };
+}
 
 // ============ icons ============
 const P = {
@@ -242,6 +287,7 @@ const P = {
   bell: 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
   arrowUR: 'M7 17 17 7M7 7h10v10',
   activity: 'M22 12h-4l-3 9L9 3l-3 9H2',
+  thought: 'M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z',
   zap: 'M13 2 3 14h9l-1 8 10-12h-9z',
   link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
   chat: 'M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z',
@@ -625,9 +671,10 @@ async function logout() {
 function BottomNav({ route }) {
   const { data } = useStore();
   const waiting = data.agents.filter((a) => a.status === 'waiting').length;
+  // Buttons, not <a href> — iOS home-screen PWA shows a top loading bar on hash <a> taps
   const tab = (views, href, icon, label, badge) => html`
-    <a href=${href} class=${`tab ${views.includes(route.view) ? 'active' : ''}`}>
-      <span class="tab-ico"><${Icon} n=${icon} s=${21} />${badge ? html`<i class="dot-badge">${badge}</i>` : null}</span>${label}</a>`;
+    <button type="button" class=${`tab ${views.includes(route.view) ? 'active' : ''}`} onClick=${() => go(href)}>
+      <span class="tab-ico"><${Icon} n=${icon} s=${21} />${badge ? html`<i class="dot-badge">${badge}</i>` : null}</span>${label}</button>`;
   return html`<nav class="bottom-nav glass">
     ${tab(['home'], '#/', 'home', 'Обзор', waiting)}${tab(['chats', 'chat'], '#/chats', 'chat', 'Чаты')}${tab(['folders', 'folder', 'project'], '#/folders', 'folder', 'Папки')}${tab(['agents'], '#/agents', 'server', 'Агенты')}${tab(['settings', 'security'], '#/settings', 'gear', 'Ещё')}
   </nav>`;
@@ -861,6 +908,7 @@ function feedToMarkdown(events, a) {
   for (const e of events) {
     if (e.kind === 'user_prompt') out.push(`**Вы (Cursor):**\n\n${e.text}\n`);
     else if (e.kind === 'owner_message') out.push(`**Вы (${e.via === 'telegram' ? 'Telegram' : 'панель'}):**\n\n${e.text}\n`);
+    else if (e.kind === 'thinking') out.push(`*Размышления${e.durationMs ? ` (${Math.round(e.durationMs / 1000)} с)` : ''}:*\n\n${e.text}\n`);
     else if (e.kind === 'agent_response') out.push(`**Агент:**\n\n${e.text}\n`);
     else if (e.kind === 'shell') out.push(`\`\`\`bash\n$ ${e.command}\n${e.output || ''}\n\`\`\`\n`);
     else if (e.kind === 'file_edit') out.push(`Правка файла \`${e.file}\`\n`);
@@ -875,6 +923,12 @@ function FeedItem({ e }) {
       return html`<div class="msg mine"><div class="bubble"><div class="who">Вы · в Cursor <button class="icon-btn xs" onClick=${() => copy(e.text)}><${Icon} n="copy" s=${13} /></button></div><${Markdown} text=${e.text} /></div><time>${clock(e.ts)}</time></div>`;
     case 'owner_message':
       return html`<div class="msg mine owner"><div class="bubble"><div class="who">Вы · ${e.via === 'telegram' ? 'Telegram' : 'панель'} <span class=${`deliv ${e.delivered ? 'ok' : 'muted'}`}><${Icon} n=${e.delivered ? 'check' : 'clock'} s=${12} />${e.delivered ? 'доставлено' : 'ждёт доставки'}</span></div><${Markdown} text=${e.text} /></div><time>${clock(e.ts)}</time></div>`;
+    case 'thinking': {
+      const sec = Number.isFinite(e.durationMs) ? Math.max(1, Math.round(e.durationMs / 1000)) : null;
+      return html`<${Collapsible} icon="thought" title=${sec != null ? `Размышления · ${sec} с` : 'Размышления'} cls="thought">
+        <${Markdown} text=${e.text} />
+      </${Collapsible}>`;
+    }
     case 'agent_response':
       return html`<div class="msg agent"><div class="bubble">
         <div class="who">Агент <span class="grow"></span>
@@ -1016,9 +1070,9 @@ function ChatView({ id }) {
 
   return html`<div class="chat">
     <header class="chat-head glass">
-      <a class="icon-btn mobile-only" href="#/chats"><${Icon} n="back" /></a>
+      <button type="button" class="icon-btn mobile-only" onClick=${() => go('#/chats')} aria-label="Назад"><${Icon} n="back" /></button>
       <div class="grow min0">
-        <div class="row gap"><span class=${`status-dot ${st.cls} ${a.nodeOnline ? '' : 'offline'}`}></span><b class="ellipsis">${a.title || 'Новый чат'}</b></div>
+        <div class="row gap"><span class=${`status-dot ${st.cls} ${a.nodeOnline ? '' : 'offline'}`}></span><b class="ellipsis">${a.title || 'Новый чат'}</b>${a.status === 'working' ? html`<span class="tag accent">думает</span>` : null}</div>
         <div class="meta ellipsis">${p?.name} · ${a.nodeName}${a.nodeOnline ? '' : ' (офлайн)'} · <span class=${st.cls}>${st.label}</span>${a.model ? ` · ${a.model}` : ''}</div>
       </div>
       <button class=${`btn sm ${a.hold ? 'accent' : 'ghost'}`} onClick=${holdMenu} title="Держать на связи"><${Icon} n="radio" s=${15} /><span class="hide-sm">${a.hold ? `На связи · ${a.holdMinutes}м` : 'На связи'}</span></button>
@@ -1977,6 +2031,7 @@ function Shell() {
 function App() {
   // Resume from session cache immediately (no boot spinner after iOS tab/PWA switch)
   const [auth, setAuth] = useState(() => (store.data ? { stage: 'ok' } : null));
+  useEffect(() => bindSpaNav(), []);
   useEffect(() => {
     tg.ready();
     markResumeGrace(5000);

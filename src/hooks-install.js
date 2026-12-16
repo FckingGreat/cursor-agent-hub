@@ -7,6 +7,7 @@ const MARK = 'hub-hook.js';
 export const HOOK_EVENTS = {
   sessionStart: { timeout: 10 },
   beforeSubmitPrompt: { timeout: 10 },
+  afterAgentThought: { timeout: 10 },
   afterAgentResponse: { timeout: 10 },
   afterShellExecution: { timeout: 10 },
   afterFileEdit: { timeout: 10 },
@@ -15,6 +16,16 @@ export const HOOK_EVENTS = {
   stop: { timeout: 14700, loop_limit: 100 },
   sessionEnd: { timeout: 10 },
 };
+
+/** True if our hub-hook entries are already in ~/.cursor/hooks.json */
+export function hooksInstalled() {
+  try {
+    const cfg = read();
+    return Object.values(cfg.hooks || {}).some((list) => (list || []).some((h) => String(h.command || '').includes(MARK)));
+  } catch {
+    return false;
+  }
+}
 
 const cursorDir = () => join(os.homedir(), '.cursor');
 const hooksFile = () => join(cursorDir(), 'hooks.json');

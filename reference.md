@@ -117,6 +117,7 @@ User-хуки в `~/.cursor/hooks.json`. Чужие записи сохраня�
 |---|---|---|
 | `sessionStart` | регистрирует чат (conversation_id, workspace, модель) | `{}` |
 | `beforeSubmitPrompt` | промпт в ленту | `{continue: true}` |
+| `afterAgentThought` | блок размышлений модели в ленту | `{}` |
 | `afterAgentResponse` | ответ агента в ленту | `{}` |
 | `afterShellExecution`, `afterFileEdit` | команда с выводом и exit code, diff правки | `{}` |
 | `preToolUse` | если в панели нажат «Стоп», возвращает `deny`; иначе ничего не решает | `{}` / `{permission: "deny"}` |

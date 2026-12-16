@@ -178,6 +178,13 @@ export class NodeSide {
         if (ctrl.stop) this.controls.set(agentKey, { ...ctrl, stop: false });
         this.event(agentKey, { kind: 'user_prompt', text: safe(p.prompt, 20000) });
         return { continue: true };
+      case 'afterAgentThought':
+        this.event(agentKey, {
+          kind: 'thinking',
+          text: safe(p.text, 20000),
+          durationMs: Number.isFinite(p.duration_ms) ? p.duration_ms : Number.isFinite(p.durationMs) ? p.durationMs : undefined,
+        });
+        return {};
       case 'afterAgentResponse':
         this.event(agentKey, { kind: 'agent_response', text: safe(p.text, 20000) });
         return {};

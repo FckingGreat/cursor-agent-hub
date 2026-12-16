@@ -235,9 +235,13 @@ export function createServer({ router, authenticate, onUpgrade, gateToken = null
       }
       // Icons/manifest: drop CORP so iOS “Add to Home Screen” can fetch them; cache briefly
       const iconish = PUBLIC_STATIC.has(pathname);
+      const ext = extname(file);
+      // JS/CSS are versioned via ?v= in index.html — allow cache so iOS PWA tab switches
+      // do not re-download the whole app (that was the top loading bar).
+      const asset = ext === '.js' || ext === '.mjs' || ext === '.css';
       return send(200, readFileSync(file), {
-        'Content-Type': MIME[extname(file)],
-        'Cache-Control': iconish ? 'public, max-age=86400' : 'no-cache',
+        'Content-Type': MIME[ext],
+        'Cache-Control': iconish || asset ? 'public, max-age=86400' : 'no-cache',
         ...(iconish ? { 'Cross-Origin-Resource-Policy': 'cross-origin' } : {}),
       });
     } catch (e) {

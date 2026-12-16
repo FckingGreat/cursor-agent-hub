@@ -2,8 +2,10 @@
   "name": "Agent Hub",
   "short_name": "Agent Hub",
   "description": "Панель управления агентами Cursor / Grok Build",
-  "start_url": "/",
+  "start_url": "/#/",
+  "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone"],
   "background_color": "#0a0a0a",
   "theme_color": "#0a0a0a",
   "icons": [

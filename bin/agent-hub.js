@@ -6,7 +6,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import readline from 'node:readline';
 import { DEFAULT_REPO, hasConfig, loadConfig, paths, updateCfg, VERSION } from '../src/config.js';
-import { installHooks, uninstallHooks } from '../src/hooks-install.js';
+import { hooksInstalled, installHooks, uninstallHooks } from '../src/hooks-install.js';
 import { installService, uninstallService } from '../src/service.js';
 import { initHub, joinHub } from '../src/setup.js';
 import { updateFromGithub } from '../src/update.js';
@@ -532,6 +532,8 @@ const commands = {
   async update() {
     const { cfg } = loadConfig();
     await updateFromGithub({ repo: flag('repo') || cfg.repo || DEFAULT_REPO, token: process.env.AGENT_HUB_GH_TOKEN, ref: flag('ref') || 'main' });
+    // Refresh Cursor hooks so new events (e.g. afterAgentThought) appear without a manual reinstall
+    if (hooksInstalled()) ok('Хуки Cursor обновлены:', installHooks());
     ok('Обновлено. Перезапуск: agent-hub restart');
   },
 

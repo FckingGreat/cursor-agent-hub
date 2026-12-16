@@ -325,6 +325,10 @@ function eventsFromComposer(db, composerId, created) {
     if (createdAt) ts = createdAt;
     else ts += 1;
     const type = bubble?.type ?? typeHint;
+    const thinking = bubble?.thinking || bubble?.thinkingText || bubble?.reasoning || bubble?.thought;
+    if (thinking && typeof thinking === 'string' && thinking.trim()) {
+      events.push({ ts: Math.max(0, ts - 1), ev: { kind: 'thinking', text: stripMarkup(thinking) } });
+    }
     if (type === 1) events.push({ ts, ev: { kind: 'user_prompt', text } });
     else if (type === 2) events.push({ ts, ev: { kind: 'agent_response', text } });
   };
