@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "1.1.12",
+  "version": "1.1.13",
   "description": "One control panel for Cursor agents on many machines: a hub, agents connected by link, folders, optional Telegram",
   "private": true,
   "type": "module",
