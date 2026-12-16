@@ -1,8 +1,20 @@
 import http from 'node:http';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
-import { ROOT } from '../config.js';
+import { ROOT, VERSION } from '../config.js';
 import { gateCookie, readGateCookie } from './auth.js';
+
+/** Rewrite ?v= on index.html so iPhone always pulls fresh CSS/JS after agent-hub update. */
+function renderIndex(filePath) {
+  let html = readFileSync(filePath, 'utf8');
+  html = html.replace(/\?v=[^"'&\s>]+/g, `?v=${VERSION}`);
+  if (html.includes('name="ah-version"')) {
+    html = html.replace(/<meta name="ah-version"[^>]*>/, `<meta name="ah-version" content="${VERSION}" />`);
+  } else {
+    html = html.replace('</head>', `  <meta name="ah-version" content="${VERSION}" />\n</head>`);
+  }
+  return html;
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -230,18 +242,21 @@ export function createServer({ router, authenticate, onUpgrade, gateToken = null
       const file = statics.get(pathname === '/' ? '/index.html' : pathname);
       if (!file) {
         // SPA fallback only for clean paths
-        if (/^\/[a-z0-9/-]*$/i.test(pathname)) return send(200, readFileSync(statics.get('/index.html')), { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache' });
+        if (/^\/[a-z0-9/-]*$/i.test(pathname)) {
+          return send(200, renderIndex(statics.get('/index.html')), { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store' });
+        }
         return send(404, { error: 'Не найдено' });
       }
-      // Icons/manifest: drop CORP so iOS “Add to Home Screen” can fetch them; cache briefly
       const iconish = PUBLIC_STATIC.has(pathname);
       const ext = extname(file);
-      // JS/CSS are versioned via ?v= in index.html — allow cache so iOS PWA tab switches
-      // do not re-download the whole app (that was the top loading bar).
+      if (pathname === '/' || pathname === '/index.html' || ext === '.html') {
+        return send(200, renderIndex(file), { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-store' });
+      }
+      // JS/CSS versioned via ?v=VERSION from index — short cache is enough
       const asset = ext === '.js' || ext === '.mjs' || ext === '.css';
       return send(200, readFileSync(file), {
         'Content-Type': MIME[ext],
-        'Cache-Control': iconish || asset ? 'public, max-age=86400' : 'no-cache',
+        'Cache-Control': iconish ? 'public, max-age=86400' : asset ? 'public, max-age=3600, must-revalidate' : 'no-store',
         ...(iconish ? { 'Cross-Origin-Resource-Policy': 'cross-origin' } : {}),
       });
     } catch (e) {

@@ -2085,10 +2085,29 @@ function Shell() {
   </div>`;
 }
 
+/** iPhone PWA: 100dvh lies — pin shell height to visualViewport. */
+function syncAppHeight() {
+  const h = window.visualViewport?.height || window.innerHeight || document.documentElement.clientHeight;
+  if (h > 0) document.documentElement.style.setProperty('--app-h', `${Math.round(h)}px`);
+}
+
 function App() {
   // Resume from session cache immediately (no boot spinner after iOS tab/PWA switch)
   const [auth, setAuth] = useState(() => (store.data ? { stage: 'ok' } : null));
   useEffect(() => bindSpaNav(), []);
+  useEffect(() => {
+    syncAppHeight();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncAppHeight);
+    vv?.addEventListener('scroll', syncAppHeight);
+    addEventListener('resize', syncAppHeight);
+    addEventListener('orientationchange', () => setTimeout(syncAppHeight, 100));
+    return () => {
+      vv?.removeEventListener('resize', syncAppHeight);
+      vv?.removeEventListener('scroll', syncAppHeight);
+      removeEventListener('resize', syncAppHeight);
+    };
+  }, []);
   useEffect(() => {
     tg.ready();
     markResumeGrace(5000);
