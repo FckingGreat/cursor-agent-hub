@@ -1,4 +1,4 @@
-import { html, render, useState, useEffect, useMemo, useRef, useCallback } from './vendor/preact-htm.mjs';
+import { html, render, useState, useEffect, useMemo, useRef, useCallback, createContext, useContext } from './vendor/preact-htm.mjs';
 import { api, setCsrf, getCsrf, setUnauthorizedHandler, notifyUnauthorized, connectLive, markResumeGrace } from './api.js';
 import { renderMarkdown, codeBlockHtml, sanitizeHtml, lineDiff } from './md.js';
 import { tg } from './tg.js';
@@ -94,13 +94,19 @@ function useLive() {
   }
 })();
 
+/** Hidden mobile panes unsubscribe so keep-alive does not re-render off-screen trees. */
+const TabActive = createContext(true);
+
 function useStore() {
+  const active = useContext(TabActive);
   const [, force] = useState(0);
   useEffect(() => {
+    if (!active) return undefined;
     const f = () => force((x) => x + 1);
     store.subs.add(f);
+    force((x) => x + 1);
     return () => store.subs.delete(f);
-  }, []);
+  }, [active]);
   return store;
 }
 async function refreshState() {
@@ -1945,17 +1951,68 @@ function useMobile() {
 }
 
 // ============ shell ============
-function mobilePane(route) {
+function mobileRootKey(route) {
   const v = route.view;
-  if (v === 'folders') return html`<${FoldersMobile} />`;
-  if (v === 'folder' || v === 'project') {
-    return html`<${AgentsList} folderId=${v === 'folder' ? route.id : null} projectId=${v === 'project' ? route.id : null} activeId=${null} />`;
+  if (v === 'security') return 'security';
+  if (v === 'settings') return 'settings';
+  if (v === 'agents') return 'agents';
+  if (v === 'folders' || v === 'folder' || v === 'project') return 'folders';
+  if (v === 'chats') return 'chats';
+  return 'home';
+}
+
+/** Keep root tabs mounted with HTML hidden (no transform/GPU) — zero flash, no spam-tap freeze. */
+function FrozenPane({ show, children }) {
+  const seen = useRef(false);
+  const cache = useRef(children);
+  if (show) {
+    seen.current = true;
+    cache.current = children;
   }
-  if (v === 'chats') return html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
-  if (v === 'agents') return html`<${Agents} />`;
-  if (v === 'security') return html`<${Security} />`;
-  if (v === 'settings') return html`<${Settings} />`;
-  return html`<${Overview} />`;
+  if (!seen.current) return null;
+  return html`<div class="m-pane" hidden=${!show}>
+    <${TabActive.Provider} value=${show}>${show ? children : cache.current}</${TabActive.Provider}>
+  </div>`;
+}
+
+function MobilePanes({ route }) {
+  const root = mobileRootKey(route);
+  const visited = useRef(new Set(['home']));
+  visited.current.add(root);
+  // Nested folder/project lists are separate from the folders root tab
+  const nestKey = route.view === 'folder' ? `folder:${route.id || ''}`
+    : route.view === 'project' ? `project:${route.id || ''}`
+      : null;
+  if (nestKey) visited.current.add(nestKey);
+  const keys = [...visited.current];
+  return html`${keys.map((k) => {
+    const on = nestKey
+      ? k === nestKey
+      : (k === root && !k.startsWith('folder:') && !k.startsWith('project:'));
+    let child = null;
+    if (k === 'home') child = html`<${Overview} />`;
+    else if (k === 'chats') child = html`<${AgentsList} folderId=${null} projectId=${null} activeId=${null} />`;
+    else if (k === 'folders') child = html`<${FoldersMobile} />`;
+    else if (k === 'agents') child = html`<${Agents} />`;
+    else if (k === 'settings') child = html`<${Settings} />`;
+    else if (k === 'security') child = html`<${Security} />`;
+    else if (k.startsWith('folder:')) child = html`<${AgentsList} folderId=${k.slice(7) || null} projectId=${null} activeId=${null} />`;
+    else if (k.startsWith('project:')) child = html`<${AgentsList} folderId=${null} projectId=${k.slice(8) || null} activeId=${null} />`;
+    return html`<${FrozenPane} key=${k} show=${on}>${child}</${FrozenPane}>`;
+  })}`;
+}
+
+function MobileShell({ route }) {
+  const scrollRef = useRef(null);
+  const key = `${route.view}:${route.id || ''}`;
+  useEffect(() => {
+    scrollRef.current?.scrollTo?.(0, 0);
+  }, [key]);
+  return html`<div class="m-shell">
+    <div class="m-scroll" ref=${scrollRef}><${MobilePanes} route=${route} /></div>
+    <${BottomNav} route=${route} />
+    <${Palette} />
+  </div>`;
 }
 
 function Shell() {
@@ -1996,14 +2053,15 @@ function Shell() {
   const v = route.view;
   const chat = v === 'chat';
   const showList = chat || v === 'chats' || v === 'folder' || v === 'project';
-  // Mobile: one pane only — no keep-alive / GPU layers (those froze iPhone on spam taps)
-  if (mobile && !chat) {
-    return html`<div class=${`layout ${showList ? 'with-list' : ''} ${v === 'folder' ? 'folder-view' : ''}`}>
-      <div class="content"><div class="body">${mobilePane(route)}</div></div>
-      <${BottomNav} route=${route} />
+
+  // Mobile chat: fullscreen over the shell (back returns to list)
+  if (mobile && chat) {
+    return html`<div class="m-shell chat-open">
+      <${ChatView} id=${route.id} />
       <${Palette} />
     </div>`;
   }
+  if (mobile) return html`<${MobileShell} route=${route} />`;
 
   let main;
   if (chat) main = html`<${ChatView} id=${route.id} />`;
@@ -2023,7 +2081,6 @@ function Shell() {
         ${main ? html`<main class="main">${main}</main>` : html`<main class="main desktop-only"><div class="empty center"><div class="empty-ico"><${Icon} n="chat" s=${26} /></div><b>Выберите чат</b><p>Слева проекты и их чаты. Проекты можно перетаскивать между папками на боковой панели.</p></div></main>`}
       </div>
     </div>
-    ${!chat ? html`<${BottomNav} route=${route} />` : null}
     <${Palette} />
   </div>`;
 }
